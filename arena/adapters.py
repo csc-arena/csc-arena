@@ -119,8 +119,8 @@ def csw_engine(name, binary, samples):
 
 
 BUILTINS = {
-    "csw24-398a0bd-fast": csw_engine("CSW24 · 398a0bd fast", "engine-398a0bd", 0),
-    "csw24-398a0bd-sim": csw_engine("CSW24 · 398a0bd sim", "engine-398a0bd", 8),
-    "csw24-baseline": csw_engine("CSW24 · baseline", "engine-baseline", 0),
-    "csw24-398a0bd-deep": csw_engine("CSW24 · 398a0bd deep", "engine-398a0bd", 20),
+    "csw24-398a0bd-fast": csw_engine("Scrabble Fast", "engine-398a0bd", 0),
+    "csw24-398a0bd-sim": csw_engine("Scrabble Standard", "engine-398a0bd", 8),
+    "csw24-baseline": csw_engine("Scrabble Baseline", "engine-baseline", 0),
+    "csw24-398a0bd-deep": csw_engine("Scrabble Deep", "engine-398a0bd", 20),
 }

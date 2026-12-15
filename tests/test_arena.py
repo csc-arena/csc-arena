@@ -136,6 +136,36 @@ class AdapterTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_engine_labels_and_saved_replay_seats(self):
+        expected = {
+            "csw24-baseline": "Scrabble Baseline",
+            "csw24-398a0bd-fast": "Scrabble Fast",
+            "csw24-398a0bd-sim": "Scrabble Standard",
+            "csw24-398a0bd-deep": "Scrabble Deep",
+        }
+        self.assertEqual({key: engine.name for key, engine in BUILTINS.items()}, expected)
+        ids = ["csw24-398a0bd-sim", "csw24-baseline"]
+        with test_server(engines=BUILTINS) as server:
+            with arena_server.connect() as db:
+                db.execute("INSERT INTO matches (id, engines, seeds) VALUES (1, ?, '[24]')", (json.dumps(ids),))
+                for leg in range(2):
+                    snapshot = {
+                        "players": ["Old name 1", "Old name 2"], "scores": [0, 0],
+                        "turns": [{"player_idx": 0, "player_name": "Old name 1"}],
+                    }
+                    db.execute("INSERT INTO games (match_id, seed, leg, document) VALUES (1, 24, ?, ?)",
+                               (leg, json.dumps(snapshot)))
+            _, _, data = http(server, "GET", "/api/matches/1")
+            summaries = json.loads(data)["games"]
+            for leg, seats in enumerate((ids, ids[::-1])):
+                names = [expected[key] for key in seats]
+                self.assertEqual(summaries[leg]["players"], names)
+                _, _, data = http(server, "GET", f"/api/games/{leg + 1}")
+                replay = json.loads(data)
+                self.assertEqual(replay["players"], names)
+                self.assertEqual(replay["turns"][0]["player_name"], names[0])
+            self.assertEqual(http(server, "GET", "/api/games/999")[0], 404)
+
     def test_favicon(self):
         with test_server() as server:
             with urlopen(f"http://127.0.0.1:{server.server_port}/favicon.ico", timeout=5) as response:

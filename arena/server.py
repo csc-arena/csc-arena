@@ -102,6 +102,11 @@ def list_matches():
         return [match_row(row) for row in db.execute("SELECT * FROM matches ORDER BY id DESC LIMIT 40")]
 
 
+def seat_names(engine_ids, leg, recorded):
+    seats = engine_ids if leg == 0 else engine_ids[::-1]
+    return [BUILTINS[key].name if key in BUILTINS else name for key, name in zip(seats, recorded)]
+
+
 def get_match(match_id):
     with connect() as db:
         row = db.execute("SELECT * FROM matches WHERE id = ?", (match_id,)).fetchone()
@@ -118,15 +123,24 @@ def get_match(match_id):
             """, (match_id,))
         ]
         for game in result["games"]:
-            for key in ("players", "scores"):
-                game[key] = json.loads(game[key])
+            game["players"] = seat_names(result["engines"], game["leg"], json.loads(game["players"]))
+            game["scores"] = json.loads(game["scores"])
         return result
 
 
 def get_game(game_id):
     with connect() as db:
-        row = db.execute("SELECT match_id, document FROM games WHERE id = ?", (game_id,)).fetchone()
-        return {"match_id": row["match_id"], **json.loads(row["document"])} if row else None
+        row = db.execute("""
+            SELECT games.match_id, games.leg, games.document, matches.engines
+            FROM games JOIN matches ON matches.id = games.match_id WHERE games.id = ?
+        """, (game_id,)).fetchone()
+    if row is None:
+        return None
+    game = json.loads(row["document"])
+    game["players"] = seat_names(json.loads(row["engines"]), row["leg"], game["players"])
+    for turn in game["turns"]:
+        turn["player_name"] = game["players"][turn["player_idx"]]
+    return {"match_id": row["match_id"], **game}
 
 
 def run_match(match_id, ids, seeds):

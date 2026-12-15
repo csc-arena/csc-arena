@@ -3,3 +3,8 @@ __pycache__/
 *.db
 *.db-*
 /audit/
+csw24.txt
+nwl23.txt
+wordlists/
+bundle/
+data/

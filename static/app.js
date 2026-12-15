@@ -14,7 +14,8 @@ const names = new Map();
 const tabs = ["arena", "replay", "historical", "protocol"];
 let route = readRoute(), match = null, matches = [], matchesLoaded = false, matchError = "";
 let game = null, current = 0, playback = null, followLive = false, logRows = [];
-let polling = false, stale = false, submitting = false, running = false, enginesLoading = false;
+let polling = false, stale = false, submitting = false, enginesLoading = false;
+let arenaToken = "";
 let gameRequest = 0, matchRequest = 0, pairKey = null, pairRows = new Map();
 let archive = [], archiveStats = null, archiveLoading = false;
 
@@ -37,10 +38,15 @@ function option(text, value) {
 }
 
 async function api(path, options) {
-  const response = await fetch("/api/" + path, options);
+  const headers = new Headers(options?.headers);
+  if (arenaToken) headers.set("Authorization", "Bearer " + arenaToken);
+  const response = await fetch("/api/" + path, {...options, headers});
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw Object.assign(new Error(data.error || "Request failed (" + response.status + ")"), {status: response.status});
+    if (response.status === 401) $("auth-form").hidden = false;
+    const retry = response.headers.get("Retry-After");
+    const message = data.error || "Request failed (" + response.status + ")";
+    throw Object.assign(new Error(retry ? message + " Retry in " + retry + " seconds." : message), {status: response.status});
   }
   return response.json();
 }
@@ -146,10 +152,11 @@ function renderMatchChoices() {
 }
 
 function renderMatch() {
-  changeText($("match-status"), match ? ({complete: "Complete", running: "Running", error: "Error"}[match.status]) :
+  changeText($("match-status"), match ? ({complete: "Complete", running: "Running", queued: "Queued", error: "Error"}[match.status]) :
     matchError ? "Error" : route.match !== null || !matchesLoaded ? "Loading" : "No matches");
   const message = match?.error || matchError || (match?.status === "running"
     ? match.games.filter((entry) => entry.reason).length + " / " + (2 * match.seeds.length) + " games complete. Replays update while games run."
+    : match?.status === "queued" ? "Waiting for a match worker."
     : !match ? (route.match !== null || !matchesLoaded ? "Loading matches…" : "Run your first paired match to see results here.") : "");
   changeText($("match-message"), message);
   $("match-message").hidden = !message;
@@ -215,7 +222,7 @@ async function updateMatch() {
 
 function updateRunControl() {
   const note = enginesLoading ? "Loading engines…" : !names.size ? "Engine list is unavailable."
-    : submitting ? "Starting match…" : running ? "Another match is running. Try again when it finishes."
+    : submitting ? "Submitting match…"
     : stale ? "Waiting for the server to reconnect…" : !matchesLoaded ? "Checking match status…" : "";
   $("run-match").disabled = Boolean(note);
   changeText($("run-note"), note);
@@ -249,12 +256,11 @@ async function loadEngines() {
 async function refreshMatches() {
   matches = await api("matches");
   matchesLoaded = true;
-  running = matches.some((entry) => entry.status === "running");
   if (route.match === null && route.game === null && matches.length) {
     navigate({...route, match: String(matches[0].id)}, "replaceState");
   } else if (route.match !== null) {
     const selected = matches.find((entry) => String(entry.id) === route.match);
-    if (!match || selected?.status === "running" || (selected && match.status !== selected.status)) {
+    if (!match || ["queued", "running"].includes(match.status) || (selected && match.status !== selected.status)) {
       await updateMatch();
     }
   }
@@ -284,16 +290,11 @@ async function submitMatch(event) {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({engines: [$("engine-a").value, $("engine-b").value], seeds: values?.map(Number)}),
     });
-    running = true;
     navigate({tab: "arena", match: String(data.match_id), game: null, archive: null});
-    setStatus("Match #" + data.match_id + " started.");
+    setStatus("Match #" + data.match_id + " accepted.");
     poll();
   } catch (error) {
     setStatus(error.message);
-    if (error.status === 409) {
-      running = true;
-      poll();
-    }
   } finally {
     submitting = false;
     updateRunControl();
@@ -543,7 +544,8 @@ function syncReplay() {
     return;
   }
   $("replay-notice").hidden = false;
-  const note = match?.status === "running" ? "Waiting for the first game to start…"
+  const note = match?.status === "queued" ? "Waiting for a match worker…"
+    : match?.status === "running" ? "Waiting for the first game to start…"
     : matchError || (route.match !== null && !match ? "Loading match…" : "Open a game from the Arena or Historical tab to start.");
   changeText($("replay-notice"), note);
 }
@@ -575,8 +577,8 @@ async function poll() {
     }
     stale = false;
     $("offline").hidden = true;
-  } catch {
-    markStale();
+  } catch (error) {
+    if (error.status !== 401) markStale();
   } finally {
     polling = false;
     updateRunControl();
@@ -650,6 +652,24 @@ async function loadArchive() {
 }
 
 function init() {
+  $("auth-form").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const input = $("auth-token");
+    arenaToken = input.value;
+    input.value = "";
+    try {
+      await api("engines");
+      $("auth-form").hidden = true;
+      changeText($("auth-error"), "");
+      if (!names.size) loadEngines();
+      loadArchive();
+      if (route.tab === "replay" && (route.game !== null || route.archive !== null) && !game) loadGame();
+      poll();
+    } catch (error) {
+      arenaToken = "";
+      changeText($("auth-error"), error.message);
+    }
+  });
   for (const control of document.querySelectorAll("[data-tab]")) {
     control.addEventListener("click", () => navigateTab(control.dataset.tab));
   }

@@ -23,6 +23,10 @@
     </nav>
   </header>
   <main class="shell">
+    <form id="auth-form" class="notice" hidden>
+      <label>Arena access token <input id="auth-token" type="password" autocomplete="off" required></label>
+      <button type="submit">Connect</button><span id="auth-error" role="status"></span>
+    </form>
     <div id="offline" class="notice warning" role="status" hidden>Live updates are unavailable. Showing the last known state; reconnecting automatically.</div>
     <section id="arena">
       <div class="intro">
@@ -157,7 +161,7 @@
         <pre>&lt;M|E|P&gt; &lt;row&gt; &lt;col&gt; &lt;H|V&gt; &lt;tiles_or_dash&gt; [&lt;score&gt;]</pre>
         <p>For a placement, use zero-based row and column, letters for new tiles, lowercase for assigned blanks, and <code>.</code> to play through a square. The first play must cover the center square <code>(7, 7)</code>. Return <code>E 0 0 H TILES</code> to exchange only when the bag contains at least seven tiles (<code>X</code> is accepted for the audit binaries), or <code>P 0 0 H -</code> to pass. The optional integer score defaults to 0; the referee computes the actual score.</p>
         <h3>Process lifecycle and limits</h3>
-        <p>The server starts one subprocess per seat at the beginning of each game, reuses it across that seat's turns, and shuts it down on completion or error. Its working directory is <code>/</code>; its environment contains only <code>PATH=os.defpath</code> and <code>LANG=C</code>; stderr is discarded. Use stdout only for protocol responses. Each response has a 90-second deadline and a 256-byte line limit (excluding the newline).</p>
+        <p>The server starts one subprocess per seat at the beginning of each game, reuses it across that seat's turns, and shuts down its process group on completion or error. Its working directory is <code>/</code>; its environment contains only <code>PATH=os.defpath</code> and <code>LANG=C</code>; stderr is discarded. Use stdout only for protocol responses. Each turn has a 90-second deadline and a 256-byte response line limit (excluding the newline). The engine process has limits of 600 CPU seconds, 1 GiB address space, and 64 open descriptors.</p>
         <h3>Register an engine</h3>
         <p>Add a unique ID to <code>BUILTINS</code> in <code>arena/adapters.py</code> and restart the arena server. Use absolute paths:</p>
         <pre>BUILTINS["my-engine"] = LineEngine(

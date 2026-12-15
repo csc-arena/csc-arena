@@ -1,16 +1,20 @@
+import hmac
 import json
 import logging
 import os
 import random
 import sqlite3
-import threading
+import time
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http import HTTPStatus
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 from .adapters import BUILTINS, HISTORICAL_DIR, WORD_LIST
 from .historical import archive_entry, archive_paths, archive_summary, read_game
+from .limits import MatchPool, RateLimiter
 from .referee import dictionary, play_match
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -25,9 +29,31 @@ FAVICON = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
 <text x="7" y="23" fill="#fff" font-family="monospace" font-size="23" font-weight="bold">A</text>
 <text x="22" y="26" fill="#fff" font-family="monospace" font-size="8">1</text>
 </svg>"""
-START_LOCK = threading.Lock()
 MAX_SEEDS = 8
+MAX_BODY = 16 * 1024
 LOG = logging.getLogger(__name__)
+SECURITY_HEADERS = (
+    ("Cache-Control", "no-store"),
+    ("X-Content-Type-Options", "nosniff"),
+    ("X-Frame-Options", "DENY"),
+    ("Referrer-Policy", "same-origin"),
+    ("Content-Security-Policy", "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"),
+)
+
+
+def env_int(name, default, minimum=1):
+    value = int(os.environ.get(name, default))
+    if value < minimum:
+        raise ValueError(f"{name} must be at least {minimum}")
+    return value
+
+
+def wordlist_signature(path):
+    if not path.is_file():
+        raise OSError("not a readable regular file")
+    with path.open("rb") as source:
+        stat = os.fstat(source.fileno())
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
 @contextmanager
@@ -60,7 +86,7 @@ def init_db():
                 UNIQUE(match_id, seed, leg)
             );
             UPDATE matches SET status = 'error', error = 'Server restarted before the match completed'
-            WHERE status = 'running';
+            WHERE status IN ('running', 'queued');
         """)
 
 
@@ -124,29 +150,30 @@ def run_match(match_id, ids, seeds):
                    (status, json.dumps(result), error, match_id))
 
 
-def start_match(ids, seeds):
-    with START_LOCK, connect() as db:
-        if db.execute("SELECT 1 FROM matches WHERE status = 'running'").fetchone():
-            return None
-        match_id = db.execute("INSERT INTO matches (engines, seeds) VALUES (?, ?)",
-                              (json.dumps(ids), json.dumps(seeds))).lastrowid
-    threading.Thread(target=run_match, args=(match_id, ids, seeds), daemon=True).start()
-    return match_id
-
-
 def match_request(data):
     if not isinstance(data, dict):
         raise ValueError("Expected a JSON object")
+    if data.keys() - {"engines", "seeds"}:
+        raise ValueError("Only engines and seeds fields are supported")
     ids, seeds = data.get("engines"), data.get("seeds")
     if not isinstance(ids, list) or len(ids) != 2 or any(type(key) is not str or key not in BUILTINS for key in ids):
         raise ValueError("Select two registered engines")
-    if seeds is None:
+    if "seeds" not in data:
         seeds = [random.SystemRandom().randrange(2**32)]
     if (not isinstance(seeds, list) or not 1 <= len(seeds) <= MAX_SEEDS
             or any(type(seed) is not int or not 0 <= seed < 2**32 for seed in seeds)
             or len(set(seeds)) != len(seeds)):
         raise ValueError("Provide 1–8 distinct integer seeds from 0 to 4294967295")
     return ids, seeds
+
+
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate JSON field")
+        result[key] = value
+    return result
 
 
 def archives():
@@ -164,94 +191,240 @@ def archive_catalog():
     return games
 
 
-class Handler(BaseHTTPRequestHandler):
-    def payload(self, status, body, content_type):
-        self.send_response(status)
-        self.send_header("Content-Type", content_type + "; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("X-Content-Type-Options", "nosniff")
-        self.end_headers()
-        self.wfile.write(body)
+class RequestTimeout(Exception):
+    pass
 
-    def json(self, value, status=200):
-        self.payload(status, json.dumps(value).encode(), "application/json")
 
-    def do_GET(self):
-        url = urlsplit(self.path)
-        path = url.path
-        if path in STATIC:
-            name, content_type = STATIC[path]
-            self.payload(200, (ROOT / "static" / name).read_bytes(), content_type)
-            return
-        if path == "/favicon.ico":
-            self.payload(200, FAVICON, "image/svg+xml")
-            return
-        if path == "/api/health":
-            self.json({"status": "ok"})
-            return
-        if path == "/api/engines":
-            self.json([{"id": key, "name": engine.name} for key, engine in BUILTINS.items()])
-            return
-        if path == "/api/matches":
-            self.json(list_matches())
-            return
-        if path == "/api/historical":
-            games = archive_catalog()
-            self.json({"games": games, "summary": archive_summary(games)} if "summary" in parse_qs(url.query) else games)
-            return
-        base, _, key = path.rpartition("/")
-        result = None
-        if key.isascii() and key.isdecimal() and len(key) <= 18:
-            if base == "/api/matches":
-                result = get_match(int(key))
-            elif base == "/api/games":
-                result = get_game(int(key))
-        if base == "/api/historical":
-            archive = archives().get(unquote(key).removesuffix(".gcg"))
-            if archive:
-                try:
-                    result = read_game(archive)
-                except (OSError, ValueError) as exc:
-                    LOG.error("Archive %s failed: %s", archive.name, exc)
-                    self.json({"error": "Historical record could not be read"}, 422)
-                    return
-        if result is None:
-            self.json({"error": "Not found"}, 404)
-        else:
-            self.json(result)
+def read_body(stream, length, timeout, sock=None):
+    deadline = time.monotonic() + timeout
+    try:
+        if sock is None:
+            return stream.read(length)
+        read = getattr(stream, "read1", None)
+        data = bytearray()
+        while len(data) < length:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RequestTimeout
+            sock.settimeout(remaining)
+            chunk = read(length - len(data)) if read else stream.read(1)
+            if not chunk:
+                break
+            data.extend(chunk)
+        return bytes(data)
+    except TimeoutError as exc:
+        raise RequestTimeout from exc
 
-    def do_POST(self):
-        if urlsplit(self.path).path != "/api/matches":
-            self.json({"error": "Not found"}, 404)
-            return
-        if self.headers.get_content_type() != "application/json":
-            self.json({"error": "Expected application/json"}, 415)
-            return
+
+def response(value, status=200, content_type="application/json", headers=()):
+    body = json.dumps(value).encode() if content_type == "application/json" else value
+    return status, [
+        ("Content-Type", content_type + "; charset=utf-8"),
+        ("Content-Length", str(len(body))),
+        *SECURITY_HEADERS, *headers,
+    ], body
+
+
+def error(message, status, *headers):
+    return response({"error": message}, status, headers=headers)
+
+
+def initialize_wordlist():
+    try:
+        signature = wordlist_signature(WORD_LIST)
+        return signature, len(dictionary(WORD_LIST))
+    except (OSError, ValueError) as exc:
+        raise RuntimeError(
+            f"Cannot load CSW24 word list at {WORD_LIST}: {exc}. "
+            "Supply a readable uppercase CSW24 word list with ARENA_WORD_LIST=/path/to/csw24.txt."
+        ) from exc
+
+
+class Arena:
+    def __init__(self):
+        self.wordlist_signature, self.dictionary_words = initialize_wordlist()
+        self.timeout = env_int("ARENA_REQUEST_TIMEOUT", 15)
+        self.token = os.environ.get("ARENA_AUTH_TOKEN", "").encode()
+        self.trust_proxy = os.environ.get("ARENA_TRUST_PROXY") == "1"
+        self.rate = RateLimiter(env_int("ARENA_RATE_LIMIT_MAX", 10), env_int("ARENA_RATE_LIMIT_WINDOW", 60))
+        self.pool = MatchPool(connect, run_match, env_int("ARENA_MAX_WORKERS", 2), env_int("ARENA_MAX_QUEUE", 8, 0))
+        init_db()
+        if not list_matches() and all(self.engine_available(engine) for engine in BUILTINS.values()):
+            self.pool.submit(["csw24-398a0bd-fast", "csw24-baseline"], [24])
+
+    @staticmethod
+    def engine_available(engine):
+        executable = Path(engine.command[0])
+        return executable.is_file() and os.access(executable, os.X_OK)
+
+    def health(self):
         try:
-            length = int(self.headers.get("Content-Length", "0"))
-            if not 0 < length <= 4096:
-                raise ValueError("Expected a JSON body of 1–4096 bytes")
-            ids, seeds = match_request(json.loads(self.rfile.read(length)))
-        except (ValueError, RecursionError) as exc:
-            self.json({"error": str(exc)}, 400)
-            return
-        match_id = start_match(ids, seeds)
+            dictionary_ok = self.wordlist_signature == wordlist_signature(WORD_LIST)
+        except OSError:
+            dictionary_ok = False
+        try:
+            with connect() as db:
+                db.execute("SELECT id FROM matches LIMIT 1").fetchone()
+                db.execute("SELECT id FROM games LIMIT 1").fetchone()
+            db_ok = True
+        except sqlite3.Error:
+            db_ok = False
+        active, queued = self.pool.counts()
+        ready = db_ok and dictionary_ok
+        return response({
+            "status": "ok" if ready else "unavailable",
+            "dictionary_words": self.dictionary_words if dictionary_ok else 0,
+            "engines_available": sum(self.engine_available(engine) for engine in BUILTINS.values()),
+            "active_matches": active, "queued_matches": queued, "max_workers": self.pool.max_workers,
+            "max_queue": self.pool.max_queue, "db_ok": db_ok,
+        }, 200 if ready else 503)
+
+    def route(self, method, url, headers, stream, peer, sock=None):
+        path = url.path
+        if path == "/api/health" and method == "GET":
+            return self.health()
+        if self.token and path.startswith("/api/"):
+            scheme, _, credential = headers.get("Authorization", "").partition(" ")
+            valid = hmac.compare_digest(credential.encode(), self.token)
+            if scheme.lower() != "bearer" or not valid:
+                return error("A valid bearer token is required", 401, ("WWW-Authenticate", "Bearer"))
+        if method == "POST" and path == "/api/matches":
+            return self.create_match(headers, stream, peer, sock)
+        if method != "GET":
+            return error("Method not allowed", 405, ("Allow", "GET, POST"))
+        return get_route(url)
+
+    def create_match(self, headers, stream, peer, sock):
+        ip = peer
+        if self.trust_proxy:
+            try:
+                ip = str(ip_address(headers.get("X-Forwarded-For", "").split(",")[0].strip()))
+            except ValueError:
+                pass
+        retry = self.rate.retry_after(ip)
+        if retry is not None:
+            return error("Too many match requests. Try again later.", 429, ("Retry-After", str(retry)))
+        length = headers.get("Content-Length", "")
+        if headers.get("Transfer-Encoding") or not length.isascii() or not length.isdecimal():
+            return error("Expected one valid Content-Length and no Transfer-Encoding", 400)
+        length = length.lstrip("0") or "0"
+        if len(length) > len(str(MAX_BODY)):
+            return error("Match request body exceeds 16 KiB", 413)
+        length = int(length)
+        if length > MAX_BODY:
+            return error("Match request body exceeds 16 KiB", 413)
+        if not length:
+            return error("Expected a JSON body", 400)
+        if headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            return error("Expected application/json", 415)
+        try:
+            body = read_body(stream, length, self.timeout, sock)
+            if len(body) != length:
+                return error("Incomplete request body", 400)
+            ids, seeds = match_request(json.loads(body.decode("utf-8"), object_pairs_hook=unique_fields))
+        except RequestTimeout:
+            return error("Request body timed out", 408)
+        except (ValueError, RecursionError):
+            return error("Invalid match JSON; provide two registered engine IDs and optional distinct integer seeds (0–4294967295)", 400)
+        if not all(self.engine_available(BUILTINS[key]) for key in ids):
+            return error("A selected engine executable is unavailable", 503)
+        try:
+            if self.wordlist_signature != wordlist_signature(WORD_LIST):
+                raise OSError
+        except OSError:
+            return error("The word list is unavailable. An operator must check the mount and restart the server.", 503)
+        match_id = self.pool.submit(ids, seeds)
         if match_id is None:
-            self.json({"error": "Another match is running. Try again when it finishes."}, 409)
-        else:
-            self.json({"match_id": match_id}, 202)
+            return error("Match queue is full. Try again later.", 503, ("Retry-After", "5"))
+        return response({"match_id": match_id}, 202)
+
+
+def get_route(url):
+    path = url.path
+    if path in STATIC:
+        name, content_type = STATIC[path]
+        return response((ROOT / "static" / name).read_bytes(), content_type=content_type)
+    if path == "/favicon.ico":
+        return response(FAVICON, content_type="image/svg+xml")
+    if path == "/api/engines":
+        return response([{"id": key, "name": engine.name} for key, engine in BUILTINS.items()
+                         if Arena.engine_available(engine)])
+    if path == "/api/matches":
+        return response(list_matches())
+    if path == "/api/historical":
+        games = archive_catalog()
+        return response({"games": games, "summary": archive_summary(games)} if "summary" in parse_qs(url.query) else games)
+    base, _, key = path.rpartition("/")
+    result = None
+    if key.isascii() and key.isdecimal() and len(key) <= 18:
+        if base == "/api/matches":
+            result = get_match(int(key))
+        elif base == "/api/games":
+            result = get_game(int(key))
+    if base == "/api/historical":
+        archive = archives().get(unquote(key).removesuffix(".gcg"))
+        if archive:
+            try:
+                result = read_game(archive)
+            except (OSError, ValueError) as exc:
+                LOG.error("Archive %s failed: %s", archive.name, exc)
+                return error("Historical record could not be read", 422)
+    return error("Not found", 404) if result is None else response(result)
+
+
+def route_request(arena, method, target, headers, stream, peer, sock=None):
+    try:
+        url = urlsplit(target)
+    except ValueError:
+        return error("Invalid request target", 400)
+    try:
+        return arena.route(method, url, headers, stream, peer, sock)
+    except (OSError, sqlite3.Error):
+        LOG.exception("Request failed")
+        return error("Arena is temporarily unavailable", 503)
+
+
+class Handler(BaseHTTPRequestHandler):
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(env_int("ARENA_REQUEST_TIMEOUT", 15))
+
+    def send_error(self, code, message=None, explain=None):
+        self.write_response(error(HTTPStatus(code).phrase, code))
+
+    def write_response(self, result):
+        status, headers, body = result
+        self.send_response(status)
+        for name, value in headers:
+            self.send_header(name, value)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def dispatch(self):
+        headers = {}
+        for name in ("Authorization", "Content-Type", "Content-Length", "Transfer-Encoding", "X-Forwarded-For"):
+            values = self.headers.get_all(name, [])
+            if len(values) > 1:
+                self.write_response(error("Duplicate request header", 400))
+                return
+            if values:
+                headers[name] = values[0]
+        self.write_response(route_request(self.server.arena, self.command, self.path, headers,
+                                          self.rfile, self.client_address[0], self.connection))
+
+    do_GET = do_POST = dispatch
 
 
 def main():
     logging.basicConfig(level=logging.INFO)
-    dictionary(WORD_LIST)
-    init_db()
-    with ThreadingHTTPServer((os.environ.get("ARENA_HOST", "0.0.0.0"), int(os.environ.get("PORT", "8080"))), Handler) as server:
-        if not list_matches():
-            start_match(["csw24-398a0bd-fast", "csw24-baseline"], [24])
-        LOG.info("Arena listening on port %s", server.server_port)
-        server.serve_forever()
+    try:
+        with ThreadingHTTPServer((os.environ.get("ARENA_HOST", "0.0.0.0"), env_int("PORT", 8080, 0)), Handler) as server:
+            server.arena = Arena()
+            LOG.info("Arena listening on port %s", server.server_port)
+            server.serve_forever()
+    except (RuntimeError, ValueError, sqlite3.Error, OSError) as exc:
+        raise SystemExit(str(exc)) from exc
 
 
 if __name__ == "__main__":

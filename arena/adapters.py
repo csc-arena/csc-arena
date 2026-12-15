@@ -1,6 +1,8 @@
 import os
 import selectors
+import signal
 import subprocess
+import sys
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -51,7 +53,8 @@ class LineAdapter:
     def __enter__(self):
         try:
             self.process = subprocess.Popen(
-                self.command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                (sys.executable, "-I", str(Path(__file__).with_name("engine_exec.py").resolve()), *self.command),
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True,
                 stderr=subprocess.DEVNULL, bufsize=0, cwd="/",
                 env={"PATH": os.defpath, "LANG": "C"},
             )
@@ -60,29 +63,37 @@ class LineAdapter:
         return self
 
     def __exit__(self, *_):
-        if self.process.poll() is None:
-            self.process.kill()
-        self.process.wait()
-        self.process.stdin.close()
-        self.process.stdout.close()
+        try:
+            os.killpg(self.process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        finally:
+            self.process.wait()
+            self.process.stdin.close()
+            self.process.stdout.close()
 
     def move(self, board, rack, bag_count, unseen):
         request = f"{bag_count} {rack or '-'} {unseen or '-'}\n" + "\n".join(board) + "\n"
+        deadline = time.monotonic() + self.timeout
         try:
-            self.process.stdin.write(request.encode("ascii"))
-            response = self.read_line().decode("ascii")
+            with selectors.DefaultSelector() as selector:
+                selector.register(self.process.stdin, selectors.EVENT_WRITE)
+                if not selector.select(max(0, deadline - time.monotonic())):
+                    raise RuntimeError("Engine timed out")
+                self.process.stdin.write(request.encode("ascii"))
+            response = self.read_line(deadline).decode("ascii")
         except (OSError, UnicodeError) as exc:
             raise RuntimeError("Engine protocol I/O failed") from exc
         return parse_move(response)
 
-    def read_line(self):
-        deadline = time.monotonic() + self.timeout
+    def read_line(self, deadline):
         with selectors.DefaultSelector() as selector:
             selector.register(self.process.stdout, selectors.EVENT_READ)
             while b"\n" not in self.pending:
                 if len(self.pending) > 256:
                     raise RuntimeError("Engine response exceeded 256 bytes")
-                if not selector.select(max(0, deadline - time.monotonic())):
+                left = deadline - time.monotonic()
+                if left <= 0 or not selector.select(left):
                     raise RuntimeError("Engine timed out")
                 chunk = os.read(self.process.stdout.fileno(), 256)
                 if not chunk:
@@ -104,7 +115,7 @@ class LineEngine:
 
 
 def csw_engine(name, binary, samples):
-    return LineEngine(name, (str(AUDIT_DIR / "build" / binary), str(WORD_LIST), str(samples)))
+    return LineEngine(name, (str((AUDIT_DIR / "build" / binary).resolve()), str(WORD_LIST.resolve()), str(samples)))
 
 
 BUILTINS = {

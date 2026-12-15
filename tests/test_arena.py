@@ -1,13 +1,22 @@
+import json
+import os
+import socket
+import subprocess
 import sys
+import time
 import unittest
 from collections import Counter
+from contextlib import contextmanager
+from http.client import HTTPConnection
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from threading import Thread
+from threading import Event, Thread
+from unittest.mock import patch
 from urllib.request import urlopen
 
-from arena.adapters import AUDIT_DIR, BUILTINS, HISTORICAL_DIR, WORD_LIST, LineAdapter, parse_move
+from arena import server as arena_server
+from arena.adapters import AUDIT_DIR, BUILTINS, HISTORICAL_DIR, WORD_LIST, LineAdapter, LineEngine, parse_move
 from arena.historical import archive_entry, archive_paths, archive_summary, read_game
 from arena.referee import EMPTY, TILES, Game, IllegalMove, Move, dictionary, play_match, score_placement, tile
 from arena.server import Handler, match_request
@@ -128,17 +137,11 @@ class AdapterTests(unittest.TestCase):
 
 class ApiTests(unittest.TestCase):
     def test_favicon(self):
-        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
-            thread = Thread(target=server.serve_forever)
-            thread.start()
-            try:
-                with urlopen(f"http://127.0.0.1:{server.server_port}/favicon.ico", timeout=5) as response:
-                    self.assertEqual(response.status, 200)
-                    self.assertEqual(response.headers.get_content_type(), "image/svg+xml")
-                    self.assertIn(b"<svg", response.read())
-            finally:
-                server.shutdown()
-                thread.join()
+        with test_server() as server:
+            with urlopen(f"http://127.0.0.1:{server.server_port}/favicon.ico", timeout=5) as response:
+                self.assertEqual(response.status, 200)
+                self.assertEqual(response.headers.get_content_type(), "image/svg+xml")
+                self.assertIn(b"<svg", response.read())
 
     def test_archive_paths_and_stats(self):
         with TemporaryDirectory() as directory:
@@ -159,7 +162,9 @@ class ApiTests(unittest.TestCase):
         self.assertEqual(match_request({"engines": ids, "seeds": [0, 5]}), (ids, [0, 5]))
         self.assertEqual(len(match_request({"engines": ids})[1]), 1)
         for payload in (None, {}, {"engines": ids, "seeds": []}, {"engines": ids, "seeds": [1, 1]},
-                        {"engines": ids, "seeds": [True]}, {"engines": ["bad", ids[0]]}):
+                        {"engines": ids, "seeds": [True]}, {"engines": ["bad", ids[0]]},
+                        {"engines": ids, "seeds": None}, {"engines": ids, "other": True},
+                        {"engines": ids, "seeds": [2**32]}):
             with self.subTest(payload=payload), self.assertRaises(ValueError):
                 match_request(payload)
 
@@ -179,3 +184,134 @@ class ApiTests(unittest.TestCase):
                 for frame in game["turns"]:
                     self.assertEqual(frame["bag_before_count"] - frame["bag_after_count"],
                                      len(frame["drawn_tiles"]) if frame["move"]["action"] == "M" else 0)
+
+
+@contextmanager
+def test_server(settings=None, engines=None):
+    env = {key: value for key, value in os.environ.items() if not key.startswith("ARENA_")}
+    with TemporaryDirectory() as directory:
+        folder = Path(directory)
+        words = folder / "words"
+        words.write_text("AA\nCAT\n", encoding="ascii")
+        with patch.dict(os.environ, {**env, **(settings or {})}, clear=True), patch.multiple(
+            arena_server, WORD_LIST=words, DB=folder / "arena.db", BUILTINS=engines or {},
+        ), ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            with patch.object(arena_server, "list_matches", return_value=[{"id": 0}]):
+                server.arena = arena_server.Arena()
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                yield server
+            finally:
+                server.shutdown()
+                thread.join()
+                server.arena.pool.workers.shutdown()
+
+
+def http(server, method, path, body=None, headers=None):
+    connection = HTTPConnection("127.0.0.1", server.server_port, timeout=5)
+    try:
+        connection.request(method, path, body=body, headers=headers or {})
+        response = connection.getresponse()
+        return response.status, response.headers, response.read()
+    finally:
+        connection.close()
+
+
+class HardeningTests(unittest.TestCase):
+    def test_missing_wordlist_fails_startup(self):
+        with TemporaryDirectory() as directory:
+            env = {**os.environ, "ARENA_WORD_LIST": str(Path(directory) / "missing"), "PORT": "0"}
+            result = subprocess.run([sys.executable, "-m", "arena.server"], env=env, capture_output=True, text=True, timeout=5)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("ARENA_WORD_LIST=/path/to/csw24.txt", result.stderr)
+
+    def test_health_and_security_headers(self):
+        with test_server() as server:
+            status, headers, body = http(server, "GET", "/api/health")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {
+                "status": "ok", "dictionary_words": 2, "engines_available": 0, "active_matches": 0,
+                "queued_matches": 0, "max_workers": 2, "max_queue": 8, "db_ok": True,
+            })
+            for name, value in arena_server.SECURITY_HEADERS:
+                self.assertEqual(headers[name], value)
+            arena_server.WORD_LIST.unlink()
+            self.assertEqual(http(server, "GET", "/api/health")[0], 503)
+            arena_server.DB.unlink()
+            status, _, body = http(server, "GET", "/api/health")
+            self.assertEqual(status, 503)
+            self.assertFalse(json.loads(body)["db_ok"])
+
+    def test_token_gate(self):
+        with test_server({"ARENA_AUTH_TOKEN": "test-token"}) as server:
+            for headers in ({}, {"Authorization": "Bearer wrong"}):
+                status, response_headers, body = http(server, "GET", "/api/matches", headers=headers)
+                self.assertEqual(status, 401)
+                self.assertEqual(response_headers["WWW-Authenticate"], "Bearer")
+                self.assertIn("error", json.loads(body))
+            self.assertEqual(http(server, "GET", "/api/health")[0], 200)
+            self.assertEqual(http(server, "GET", "/")[0], 200)
+            self.assertEqual(http(server, "GET", "/api/matches", headers={"Authorization": "Bearer test-token"})[0], 200)
+
+    def test_request_size_and_rate_limit(self):
+        with test_server({"ARENA_RATE_LIMIT_MAX": "1", "ARENA_TRUST_PROXY": "1"}) as server:
+            headers = {"Content-Type": "application/json", "X-Forwarded-For": "192.0.2.1, 192.0.2.3"}
+            self.assertEqual(http(server, "POST", "/api/matches", b"x" * (16 * 1024 + 1), headers)[0], 413)
+            status, response_headers, _ = http(server, "POST", "/api/matches", b"{}", headers)
+            self.assertEqual(status, 429)
+            self.assertGreater(int(response_headers["Retry-After"]), 0)
+            headers["X-Forwarded-For"] = "192.0.2.2, 192.0.2.3"
+            self.assertEqual(http(server, "POST", "/api/matches", b"{}", headers)[0], 400)
+
+    def test_body_timeout(self):
+        with test_server({"ARENA_REQUEST_TIMEOUT": "1"}) as server, socket.create_connection(
+            ("127.0.0.1", server.server_port), timeout=3,
+        ) as client:
+            client.sendall(b"POST /api/matches HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+                           b"Content-Length: 10\r\n\r\n{")
+            self.assertIn(b"408", client.makefile("rb").readline())
+
+    def test_queue_bounds_and_promotes(self):
+        release, started, promoted = Event(), Event(), Event()
+        engine = LineEngine("Dummy", (sys.executable,))
+
+        def run(match_id, *_):
+            (started if match_id == 1 else promoted).set()
+            release.wait(5)
+            with arena_server.connect() as db:
+                db.execute("UPDATE matches SET status = 'complete' WHERE id = ?", (match_id,))
+
+        with patch.object(arena_server, "run_match", run), test_server(
+            {"ARENA_MAX_WORKERS": "1", "ARENA_MAX_QUEUE": "1"}, {"dummy": engine},
+        ) as server:
+            try:
+                body = b'{"engines":["dummy","dummy"],"seeds":[1]}'
+                headers = {"Content-Type": "application/json"}
+                self.assertEqual(http(server, "POST", "/api/matches", body, headers)[0], 202)
+                self.assertTrue(started.wait(2))
+                self.assertEqual(http(server, "POST", "/api/matches", body, headers)[0], 202)
+                self.assertEqual(json.loads(http(server, "GET", "/api/matches/2")[2])["status"], "queued")
+                health = json.loads(http(server, "GET", "/api/health")[2])
+                self.assertEqual((health["active_matches"], health["queued_matches"]), (1, 1))
+                status, retry, _ = http(server, "POST", "/api/matches", body, headers)
+                self.assertEqual(status, 503)
+                self.assertGreater(int(retry["Retry-After"]), 0)
+            finally:
+                release.set()
+            self.assertTrue(promoted.wait(2))
+
+    def test_process_limits_and_timeout_kill_group(self):
+        helper = (
+            "import os,resource,time\n"
+            "print(os.getpgrp(),resource.getrlimit(resource.RLIMIT_NOFILE)[0],flush=True)\n"
+            "if os.fork()==0: time.sleep(30)\n"
+            "time.sleep(30)\n"
+        )
+        with LineAdapter((sys.executable, "-c", helper), timeout=1) as adapter:
+            group, descriptors = map(int, adapter.read_line(time.monotonic() + 1).split())
+            self.assertEqual(group, adapter.process.pid)
+            self.assertLessEqual(descriptors, 64)
+            with self.assertRaisesRegex(RuntimeError, "timed out"):
+                adapter.move(EMPTY, "ACT", 86, "")
+        self.assertEqual(adapter.process.returncode, -9)

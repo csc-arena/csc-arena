@@ -1,0 +1,10 @@
+.git
+tests
+**/__pycache__
+**/*.py[cod]
+**/*.db*
+**/*.txt
+audit
+bundle
+wordlists
+data

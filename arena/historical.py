@@ -1,10 +1,41 @@
 import re
 from collections import Counter
+from functools import lru_cache
 
 from .referee import EMPTY, TILES, Move, bag_record, place_tiles, placement, remove_tiles, tile
 
 EVENT = re.compile(r"^>([^:]+):\s+(.+)\s+([+-]\d+)\s+(-?\d+)$")
 COORD = re.compile(r"^(?:([A-O])(\d{1,2})|(\d{1,2})([A-O]))$")
+
+
+def archive_paths(directory):
+    def order(path):
+        seed = re.match(r"^(\d+)(?:-|$)", path.stem)
+        return (seed is None, int(seed[1]) if seed else 0, path.stem)
+
+    return sorted((path for path in directory.glob("*.gcg") if path.is_file()), key=order)
+
+
+@lru_cache(maxsize=128)
+def archive_entry(path, modified_ns):
+    game = read_game(path)
+    engine_seat = next(
+        (seat for seat, player in enumerate(game["players"]) if player in ("Engine", "Independent Engine")),
+        None,
+    )
+    spread = None if engine_seat is None else game["scores"][engine_seat] - game["scores"][1 - engine_seat]
+    return {
+        "name": path.stem, "seed": game["seed"], "players": game["players"], "scores": game["scores"],
+        "spread": spread, "outcome": None if spread is None else "win" if spread > 0 else "loss" if spread < 0 else "tie",
+    }
+
+
+def archive_summary(games):
+    spreads = [game["spread"] for game in games if game.get("spread") is not None]
+    return {
+        "wins": sum(spread > 0 for spread in spreads), "losses": sum(spread < 0 for spread in spreads),
+        "ties": spreads.count(0), "average_spread": sum(spreads) / len(spreads) if spreads else None,
+    }
 
 
 def read_game(path):

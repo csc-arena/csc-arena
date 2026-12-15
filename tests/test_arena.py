@@ -1,11 +1,16 @@
 import sys
 import unittest
 from collections import Counter
+from http.server import ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Thread
+from urllib.request import urlopen
 
 from arena.adapters import AUDIT_DIR, BUILTINS, HISTORICAL_DIR, WORD_LIST, LineAdapter, parse_move
-from arena.historical import read_game
+from arena.historical import archive_entry, archive_paths, archive_summary, read_game
 from arena.referee import EMPTY, TILES, Game, IllegalMove, Move, dictionary, play_match, score_placement, tile
-from arena.server import match_request
+from arena.server import Handler, match_request
 
 
 class RefereeTests(unittest.TestCase):
@@ -92,6 +97,15 @@ class AdapterTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "exited without a move"):
                 adapter.move(EMPTY, "ACT", 86, "")
 
+    def test_optional_engine_score_and_parse_diagnostic(self):
+        self.assertEqual(parse_move("M 5 6 V A.b"), Move("M", 5, 6, "V", "A.b"))
+        self.assertEqual(parse_move("P 0 0 H -"), Move("P"))
+        self.assertEqual(parse_move("E 0 0 H A"), Move("E", tiles="A"))
+        for line in ("", "P 0 0 H - NaN", "diagnostic", "M 12 8 X AA"):
+            with self.subTest(line=line), self.assertRaises(RuntimeError) as caught:
+                parse_move(line)
+            self.assertIn(repr(line), str(caught.exception))
+
     @unittest.skipUnless(WORD_LIST.is_file() and all((AUDIT_DIR / "build" / name).is_file()
                          for name in ("engine-398a0bd", "engine-baseline")), "audit binaries not installed")
     def test_paired_match_uses_duplicate_openings_and_swaps_seats(self):
@@ -113,6 +127,33 @@ class AdapterTests(unittest.TestCase):
 
 
 class ApiTests(unittest.TestCase):
+    def test_favicon(self):
+        with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+            thread = Thread(target=server.serve_forever)
+            thread.start()
+            try:
+                with urlopen(f"http://127.0.0.1:{server.server_port}/favicon.ico", timeout=5) as response:
+                    self.assertEqual(response.status, 200)
+                    self.assertEqual(response.headers.get_content_type(), "image/svg+xml")
+                    self.assertIn(b"<svg", response.read())
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_archive_paths_and_stats(self):
+        with TemporaryDirectory() as directory:
+            folder = Path(directory)
+            names = ["1-quackle-first", "2-engine-first", "10-engine-first", "13-quackle-first", "native"]
+            for name in reversed(names):
+                (folder / f"{name}.gcg").touch()
+            (folder / "3.done").touch()
+            self.assertEqual([path.stem for path in archive_paths(folder)], names)
+        self.assertEqual(archive_summary([]), {"wins": 0, "losses": 0, "ties": 0, "average_spread": None})
+        self.assertEqual(
+            archive_summary([{"spread": 32}, {"spread": -17}, {"spread": 0}, {"error": "unreadable"}]),
+            {"wins": 1, "losses": 1, "ties": 1, "average_spread": 5},
+        )
+
     def test_match_request(self):
         ids = ["csw24-baseline", "csw24-398a0bd-fast"]
         self.assertEqual(match_request({"engines": ids, "seeds": [0, 5]}), (ids, [0, 5]))
@@ -129,6 +170,9 @@ class ApiTests(unittest.TestCase):
         for path in paths:
             with self.subTest(path=path.name):
                 game = read_game(path)
+                summary = archive_entry(path, path.stat().st_mtime_ns)
+                engine_seat = 0 if game["players"][0] in ("Engine", "Independent Engine") else 1
+                self.assertEqual(summary["spread"], game["scores"][engine_seat] - game["scores"][1 - engine_seat])
                 self.assertEqual(game["initial"]["bag_after_count"], 86)
                 self.assertTrue(game["turns"])
                 self.assertEqual(game["scores"], game["turns"][-1]["scores_after"])

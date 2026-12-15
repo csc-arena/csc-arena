@@ -7,10 +7,10 @@ import threading
 from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
 
 from .adapters import BUILTINS, HISTORICAL_DIR, WORD_LIST
-from .historical import read_game
+from .historical import archive_entry, archive_paths, archive_summary, read_game
 from .referee import dictionary, play_match
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -20,6 +20,11 @@ STATIC = {
     "/styles.css": ("styles.css", "text/css"),
     "/app.js": ("app.js", "application/javascript"),
 }
+FAVICON = b"""<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
+<rect width="32" height="32" rx="5" fill="#215640"/>
+<text x="7" y="23" fill="#fff" font-family="monospace" font-size="23" font-weight="bold">A</text>
+<text x="22" y="26" fill="#fff" font-family="monospace" font-size="8">1</text>
+</svg>"""
 START_LOCK = threading.Lock()
 MAX_SEEDS = 8
 LOG = logging.getLogger(__name__)
@@ -94,8 +99,8 @@ def get_match(match_id):
 
 def get_game(game_id):
     with connect() as db:
-        row = db.execute("SELECT document FROM games WHERE id = ?", (game_id,)).fetchone()
-        return json.loads(row["document"]) if row else None
+        row = db.execute("SELECT match_id, document FROM games WHERE id = ?", (game_id,)).fetchone()
+        return {"match_id": row["match_id"], **json.loads(row["document"])} if row else None
 
 
 def run_match(match_id, ids, seeds):
@@ -145,7 +150,18 @@ def match_request(data):
 
 
 def archives():
-    return {path.stem: path for path in sorted(HISTORICAL_DIR.glob("*.gcg")) if path.is_file()}
+    return {path.stem: path for path in archive_paths(HISTORICAL_DIR)}
+
+
+def archive_catalog():
+    games = []
+    for name, path in archives().items():
+        try:
+            games.append(archive_entry(path, path.stat().st_mtime_ns))
+        except (OSError, ValueError) as exc:
+            LOG.error("Archive %s failed: %s", path.name, exc)
+            games.append({"name": name, "error": "Historical record could not be read"})
+    return games
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -162,10 +178,14 @@ class Handler(BaseHTTPRequestHandler):
         self.payload(status, json.dumps(value).encode(), "application/json")
 
     def do_GET(self):
-        path = urlsplit(self.path).path
+        url = urlsplit(self.path)
+        path = url.path
         if path in STATIC:
             name, content_type = STATIC[path]
             self.payload(200, (ROOT / "static" / name).read_bytes(), content_type)
+            return
+        if path == "/favicon.ico":
+            self.payload(200, FAVICON, "image/svg+xml")
             return
         if path == "/api/health":
             self.json({"status": "ok"})
@@ -177,7 +197,8 @@ class Handler(BaseHTTPRequestHandler):
             self.json(list_matches())
             return
         if path == "/api/historical":
-            self.json([{"name": name} for name in archives()])
+            games = archive_catalog()
+            self.json({"games": games, "summary": archive_summary(games)} if "summary" in parse_qs(url.query) else games)
             return
         base, _, key = path.rpartition("/")
         result = None
@@ -226,7 +247,7 @@ def main():
     logging.basicConfig(level=logging.INFO)
     dictionary(WORD_LIST)
     init_db()
-    with ThreadingHTTPServer(("0.0.0.0", int(os.environ.get("PORT", "8080"))), Handler) as server:
+    with ThreadingHTTPServer((os.environ.get("ARENA_HOST", "0.0.0.0"), int(os.environ.get("PORT", "8080"))), Handler) as server:
         if not list_matches():
             start_match(["csw24-398a0bd-fast", "csw24-baseline"], [24])
         LOG.info("Arena listening on port %s", server.server_port)

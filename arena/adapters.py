@@ -25,11 +25,11 @@ class Engine(Protocol):
 
 def parse_move(line):
     parts = line.split()
-    if len(parts) == 6:
-        action, row, col, direction, tiles, score = parts
+    if len(parts) in (5, 6):
+        action, row, col, direction, tiles, *score = parts
         try:
             row, col = int(row), int(col)
-            int(score)
+            int(score[0] if score else "0")
             if action == "X":
                 action = "E"
             if action == "P" and tiles == "-":
@@ -40,7 +40,7 @@ def parse_move(line):
                 return Move("M", row, col, direction, tiles)
         except ValueError:
             pass
-    raise RuntimeError("Invalid move response from engine")
+    raise RuntimeError(f"Invalid move response from engine: {line!r}")
 
 
 class LineAdapter:

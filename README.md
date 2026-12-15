@@ -12,6 +12,8 @@ ARENA_AUDIT_DIR=/path/to/scrabble-engine python3 -m arena.server
 
 Open [localhost:8080](http://localhost:8080). By default the server looks for the bundle in `/home/ubuntu/repos/csw24-audit/scrabble-engine` and stores games in `/home/ubuntu/repos/scrabble-arena-data/arena.db`. Set `PORT`, `ARENA_DB`, `ARENA_WORD_LIST`, or `ARENA_HISTORICAL_DIR` to override defaults. When the database is empty the server starts a Fast vs Baseline match at seed 24.
 
+The downloadable Linux x86-64 app package already contains the audit assets in `audit/`. From the extracted `scrabble-arena` folder, run `./start-local.sh`; it binds to localhost and stores matches in `data/arena.db`. You can override the port with `PORT=8081 ./start-local.sh`.
+
 The four built-in entries are the audited 398a0bd engine at three search settings and the supplied baseline. The Quackle audit games are available in the Historical tab. Historical draws are reconstructed from recorded racks; their physical order isn't known.
 
 ## Add a live engine

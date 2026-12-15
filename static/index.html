@@ -4,6 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Scrabble Engine Arena</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
 </head>
@@ -22,6 +23,7 @@
     </nav>
   </header>
   <main class="shell">
+    <div id="offline" class="notice warning" role="status" hidden>Live updates are unavailable. Showing the last known state; reconnecting automatically.</div>
     <section id="arena">
       <div class="intro">
         <p class="eyebrow">01 / Match workbench</p>
@@ -32,18 +34,29 @@
         <div class="panel">
           <h3>New match</h3>
           <form id="match-form">
-            <label>Engine A <select id="engine-a" required></select></label>
-            <label>Engine B <select id="engine-b" required></select></label>
+            <label>Engine A <select id="engine-a" required disabled></select></label>
+            <label>Engine B <select id="engine-b" required disabled></select></label>
             <label>Seeds <input id="seeds" placeholder="Random if left blank" aria-describedby="seeds-hint"></label>
-            <small id="seeds-hint">Up to 8 distinct integers, separated by commas.</small>
-            <button id="run-match" class="primary" type="submit">Run paired match</button>
+            <small id="seeds-hint">Up to 8 distinct integers (0–4294967295), separated by commas.</small>
+            <button id="run-match" class="primary" type="submit" aria-describedby="run-note" disabled>Run paired match</button>
+            <small id="run-note" role="status">Loading engines…</small>
           </form>
+          <div id="engine-error" class="notice warning" hidden>
+            <p id="engine-error-message" role="status"></p><button id="retry-engines" type="button">Retry</button>
+          </div>
           <p id="form-status" class="notice" role="status" hidden></p>
         </div>
         <div class="panel">
           <div class="spread"><h3>Duplicate scoreboard</h3><span id="match-status" class="pill">Loading</span></div>
           <label class="match-picker">Match <select id="match-choice" aria-label="Match"></select></label>
-          <div id="scoreboard" aria-live="polite"><p>Loading matches…</p></div>
+          <div id="scoreboard" aria-live="polite">
+            <p id="match-message">Loading matches…</p>
+            <div id="match-stats" class="stats" hidden></div>
+            <div id="pair-table" class="table-scroll" tabindex="0" role="region" aria-label="Paired game scores" hidden>
+              <table><thead><tr><th>Seed</th><th>Game 1</th><th>Game 2</th><th>A spread</th></tr></thead><tbody id="pairs"></tbody></table>
+            </div>
+            <p id="match-footnote" class="muted" hidden>Game scores are shown in seat order. Engine A starts Game 1; Engine B starts Game 2.</p>
+          </div>
         </div>
       </div>
     </section>
@@ -55,10 +68,19 @@
         <p>Inspect every turn, the rack changes, and the tiles still in the bag.</p>
       </div>
       <p id="replay-notice" class="notice" role="status">Open a game from the Arena or Historical tab to start.</p>
+      <div id="game-error" class="panel warning" hidden>
+        <h3 id="game-error-title"></h3><p id="game-error-message" role="status"></p>
+        <button id="replay-back" type="button">Back to Arena</button>
+        <button id="retry-game" type="button" hidden>Retry</button>
+      </div>
       <div id="viewer" hidden>
         <div class="game-header panel">
           <div><h3 id="game-title"></h3><p id="game-caption"></p></div>
           <label id="game-choice-label">Game <select id="game-choice"></select></label>
+          <div id="archive-nav" class="archive-nav" hidden>
+            <button id="prev-game" type="button">Previous game</button>
+            <button id="next-game" type="button">Next game</button>
+          </div>
         </div>
         <div class="viewer-grid">
           <div class="panel board-panel">
@@ -74,6 +96,7 @@
               <input id="scrub" type="range" min="0" max="0" value="0" aria-label="Replay turn">
               <output id="turn-number" for="scrub"></output>
             </div>
+            <button id="jump-live" class="primary" type="button" hidden>Jump to live</button>
           </div>
           <div class="inspector">
             <div class="panel"><h3>Seats &amp; racks</h3><div id="racks"></div><p class="muted" id="current-draw"></p></div>
@@ -82,7 +105,7 @@
         </div>
         <div class="panel log-panel">
           <div class="spread"><h3>Move &amp; draw log</h3><span class="muted" id="log-note"></span></div>
-          <div class="table-scroll">
+          <div id="move-scroll" class="table-scroll" tabindex="0" role="region" aria-label="Move and draw log">
             <table><thead><tr><th>Turn</th><th>Player</th><th>Move</th><th>Points</th><th>Drawn</th><th>Bag</th><th>Think</th></tr></thead>
             <tbody id="move-log"></tbody></table>
           </div>
@@ -96,7 +119,25 @@
         <h2>Historical games vs Quackle</h2>
         <p>Browse the supplied CSW24 audit records. The bag and draws are reconstructed from the board and recorded racks; draw order is not available.</p>
       </div>
-      <div id="archive" class="archive panel">Loading archive…</div>
+      <div class="panel">
+        <p id="archive-notice" role="status">Loading archive…</p>
+        <button id="retry-archive" type="button" hidden>Retry</button>
+        <div id="archive" hidden>
+          <div id="archive-summary" class="stats" aria-label="Historical engine results"></div>
+          <div class="archive-controls">
+            <label>Outcome
+              <select id="archive-filter"><option value="">All outcomes</option><option value="win">Wins</option><option value="loss">Losses</option><option value="tie">Ties</option></select>
+            </label>
+            <label>Sort by
+              <select id="archive-sort"><option value="seed">Seed (ascending)</option><option value="high">Highest spread</option><option value="low">Lowest spread</option></select>
+            </label>
+          </div>
+          <p id="archive-empty" hidden>No games match this filter.</p>
+          <div class="table-scroll" tabindex="0" role="region" aria-label="Historical game results">
+            <table><thead><tr><th>Game</th><th>Engine score</th><th>Quackle score</th><th>Outcome</th><th>Spread</th></tr></thead><tbody id="archive-games"></tbody></table>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section id="protocol" hidden>
@@ -113,8 +154,15 @@
 &lt;row 14: 15 characters&gt;</pre>
         <p>Board characters: <code>.</code> empty, <code>A–Z</code> letters and <code>a–z</code> placed blanks. The rack uses uppercase letters and <code>?</code> for blanks. Unseen is the sorted combined multiset of tiles in the bag and on the opposing rack. It never reveals which tile is where or the draw order.</p>
         <h3>Response: one flushed line per turn</h3>
-        <pre>&lt;M|E|P&gt; &lt;row&gt; &lt;col&gt; &lt;H|V&gt; &lt;tiles_or_dash&gt; &lt;score&gt;</pre>
-        <p>For a placement, use zero-based row and column, letters for new tiles, lowercase for assigned blanks, and <code>.</code> to play through a square. Return <code>E 0 0 H TILES 0</code> for an exchange (<code>X</code> is accepted for the audit binaries), or <code>P 0 0 H - 0</code> to pass. The referee calculates the actual score. Use stdout only for moves.</p>
+        <pre>&lt;M|E|P&gt; &lt;row&gt; &lt;col&gt; &lt;H|V&gt; &lt;tiles_or_dash&gt; [&lt;score&gt;]</pre>
+        <p>For a placement, use zero-based row and column, letters for new tiles, lowercase for assigned blanks, and <code>.</code> to play through a square. The first play must cover the center square <code>(7, 7)</code>. Return <code>E 0 0 H TILES</code> to exchange only when the bag contains at least seven tiles (<code>X</code> is accepted for the audit binaries), or <code>P 0 0 H -</code> to pass. The optional integer score defaults to 0; the referee computes the actual score.</p>
+        <h3>Process lifecycle and limits</h3>
+        <p>The server starts one subprocess per seat at the beginning of each game, reuses it across that seat's turns, and shuts it down on completion or error. Its working directory is <code>/</code>; its environment contains only <code>PATH=os.defpath</code> and <code>LANG=C</code>; stderr is discarded. Use stdout only for protocol responses. Each response has a 90-second deadline and a 256-byte line limit (excluding the newline).</p>
+        <h3>Register an engine</h3>
+        <p>Add a unique ID to <code>BUILTINS</code> in <code>arena/adapters.py</code> and restart the arena server. Use absolute paths:</p>
+        <pre>BUILTINS["my-engine"] = LineEngine(
+    "My Scrabble engine", ("/absolute/path/to/wrapper",)
+)</pre>
         <h3>Quackle and Akuru</h3>
         <p>Quackle is available here through the historical audit games. To add either engine for live play, wrap its position evaluator in this protocol and register the wrapper on the server. The wrapper chooses a move from the provided position without running the real game, drawing real tiles, or passing a shared bag or RNG to the referee.</p>
       </article>

@@ -11,9 +11,12 @@ const premiums = [
 ];
 const labels = {T: "TW", D: "DW", t: "TL", d: "DL", ".": ""};
 const names = new Map();
-let tab = "arena", matchId = null, match = null, gameId = null, historicalName = null;
-let game = null, current = 0, playback = null, logRows = [], replayRequest = 0, matchRequest = 0;
-let polling = false, submitting = false, running = false;
+const tabs = ["arena", "replay", "historical", "protocol"];
+let route = readRoute(), match = null, matches = [], matchesLoaded = false, matchError = "";
+let game = null, current = 0, playback = null, followLive = false, logRows = [];
+let polling = false, stale = false, submitting = false, running = false, enginesLoading = false;
+let gameRequest = 0, matchRequest = 0, pairKey = null, pairRows = new Map();
+let archive = [], archiveStats = null, archiveLoading = false;
 
 function node(tag, value = "", className = "") {
   const element = document.createElement(tag);
@@ -37,26 +40,83 @@ async function api(path, options) {
   const response = await fetch("/api/" + path, options);
   if (!response.ok) {
     const data = await response.json().catch(() => ({}));
-    throw new Error(data.error || "Request failed (" + response.status + ")");
+    throw Object.assign(new Error(data.error || "Request failed (" + response.status + ")"), {status: response.status});
   }
   return response.json();
 }
 
-function chooseTab(next) {
-  tab = next;
+function readRoute() {
+  const params = new URLSearchParams(location.search);
+  const tab = params.get("tab");
+  const archive = params.get("archive");
+  const game = params.get("game");
+  return {
+    tab: tabs.includes(tab) ? tab : game !== null || archive !== null ? "replay" : "arena",
+    match: params.get("match"),
+    game: archive === null ? game : null,
+    archive,
+  };
+}
+
+function navigate(next, mode = "pushState") {
+  const previous = route;
+  route = next;
+  if (mode) {
+    const url = new URL(location.href);
+    const values = {...route, game: route.tab === "replay" ? route.game : null, archive: route.tab === "replay" ? route.archive : null};
+    for (const [key, value] of Object.entries(values)) {
+      if (value === null) url.searchParams.delete(key);
+      else url.searchParams.set(key, value);
+    }
+    if (url.href !== location.href) history[mode](null, "", url);
+  }
   for (const control of document.querySelectorAll("[data-tab]")) {
-    const active = next === control.dataset.tab;
+    const active = route.tab === control.dataset.tab;
     $(control.dataset.tab).hidden = !active;
     if (active) control.setAttribute("aria-current", "page");
     else control.removeAttribute("aria-current");
   }
-  if (next !== "replay") stopPlaying();
-  else if (!game && gameId === null && historicalName === null && match?.games.length) openGame(match.games[0].id);
+  if (route.match !== previous.match) {
+    match = null;
+    matchError = "";
+    renderMatch();
+    renderMatchChoices();
+    updateMatch().catch(markStale);
+  }
+  const changedGame = route.game !== previous.game || route.archive !== previous.archive ||
+    (route.match !== previous.match && route.game !== null && previous.match !== null);
+  if (changedGame) resetGame();
+  if (route.tab === "replay") syncReplay();
+  else stopPlaying();
+}
+
+function navigateTab(tab) {
+  if (tab === route.tab) return;
+  navigate({...route, tab, game: null, archive: null});
 }
 
 const matchLabel = (entry) => "#" + entry.id + " · " + entry.engines.map((id) => names.get(id) || id).join(" vs ");
 const signed = (score) => score > 0 ? "+" + score : String(score);
+const rounded = (score) => signed(Math.round(score * 10) / 10);
+const recordLabel = ({wins, losses, ties}) => [wins, losses, ties].join("–");
 const gameLabel = (entry) => "Seed " + entry.seed + " · Game " + (entry.leg + 1);
+
+function changeText(element, value) {
+  if (element.textContent !== String(value)) element.textContent = value;
+}
+
+function setOptions(select, entries, selected) {
+  const existing = new Map([...select.options].map((entry) => [entry.value, entry]));
+  entries.forEach(([label, value], index) => {
+    const key = String(value);
+    const entry = existing.get(key) || option(label, key);
+    changeText(entry, label);
+    if (select.options[index] !== entry) select.insertBefore(entry, select.options[index] || null);
+    existing.delete(key);
+  });
+  for (const entry of existing.values()) entry.remove();
+  if (selected !== null && select.value !== String(selected)) select.value = selected;
+}
 
 function row(values) {
   const tr = node("tr");
@@ -68,88 +128,138 @@ function row(values) {
   return tr;
 }
 
-function table(headers) {
-  const element = node("table");
-  const tr = node("tr");
-  tr.append(...headers.map((header) => node("th", header)));
-  element.createTHead().append(tr);
-  const wrapper = node("div", "", "table-scroll");
-  wrapper.append(element);
-  return [wrapper, element.createTBody()];
+function renderStats(id, stats) {
+  const container = $(id);
+  if (container.dataset.stats !== stats.join("|")) {
+    container.replaceChildren(...stats.map((value) => node("span", value)));
+    container.dataset.stats = stats.join("|");
+  }
+}
+
+function renderMatchChoices() {
+  const entries = matches.map((entry) => [matchLabel(entry), entry.id]);
+  if (route.match !== null && !entries.some(([, id]) => String(id) === route.match)) {
+    entries.push([match ? matchLabel(match) : "Match #" + route.match, route.match]);
+  }
+  setOptions($("match-choice"), entries.length ? entries : [[matchesLoaded ? "No matches yet" : "Loading matches…", ""]], route.match);
+  $("match-choice").disabled = !entries.length;
 }
 
 function renderMatch() {
-  const scoreboard = $("scoreboard");
-  scoreboard.replaceChildren();
-  $("match-status").textContent = match ? ({complete: "Complete", running: "Running", error: "Error"}[match.status]) : "No matches";
-  if (!match) {
-    scoreboard.append(node("p", "Run your first paired match to see results here."));
-    return;
-  }
-  if (match.error) scoreboard.append(node("p", match.error, "notice"));
-  if (match.status === "running") {
-    const complete = match.games.filter((entry) => entry.reason).length;
-    scoreboard.append(node("p", complete + " / " + (2 * match.seeds.length) + " games complete. Replays update while games run."));
-  }
+  changeText($("match-status"), match ? ({complete: "Complete", running: "Running", error: "Error"}[match.status]) :
+    matchError ? "Error" : route.match !== null || !matchesLoaded ? "Loading" : "No matches");
+  const message = match?.error || matchError || (match?.status === "running"
+    ? match.games.filter((entry) => entry.reason).length + " / " + (2 * match.seeds.length) + " games complete. Replays update while games run."
+    : !match ? (route.match !== null || !matchesLoaded ? "Loading matches…" : "Run your first paired match to see results here.") : "");
+  changeText($("match-message"), message);
+  $("match-message").hidden = !message;
+  $("match-message").classList.toggle("warning", Boolean(matchError || match?.error));
+  $("match-stats").hidden = !match?.result;
+  $("pair-table").hidden = !match;
+  $("match-footnote").hidden = !match;
+  if (!match) return;
   if (match.result) {
-    const stats = node("div", "", "stats");
-    stats.append(...[
+    renderStats("match-stats", [
       "Total A spread " + signed(match.result.total_spread),
-      "Average per seed " + signed(Math.round(match.result.average_spread * 10) / 10),
-      "A W–L–T " + [match.result.wins, match.result.losses, match.result.ties].join("–"),
-    ].map((value) => node("span", value)));
-    scoreboard.append(stats);
+      "Average per seed " + rounded(match.result.average_spread),
+      "A W–L–T " + recordLabel(match.result),
+    ]);
   }
-  const [pairTable, pairs] = table(["Seed", "Game 1", "Game 2", "A spread"]);
+  if (pairKey !== match.id) {
+    pairKey = match.id;
+    pairRows = new Map(match.seeds.map((seed) => [seed, row([seed, "Pending", "Pending", "—"])]));
+    $("pairs").replaceChildren(...pairRows.values());
+  }
   for (const seed of match.seeds) {
-    const games = [0, 1].map((leg) => match.games.find((entry) => entry.seed === seed && entry.leg === leg));
+    const cells = pairRows.get(seed).cells;
+    for (const entry of match.games.filter((candidate) => candidate.seed === seed)) {
+      const cell = cells[entry.leg + 1];
+      const label = (entry.reason ? entry.scores.join("–") : "Turn " + entry.turns) + " ↗";
+      if (cell.firstElementChild) changeText(cell.firstElementChild, label);
+      else cell.replaceChildren(button(label, () => openGame(entry.id)));
+    }
     const pair = match.result?.pairs.find((entry) => entry.seed === seed);
-    pairs.append(row([seed, ...games.map((entry) => {
-      if (!entry) return "Pending";
-      const state = entry.reason ? entry.scores.join("–") : "Turn " + entry.turns;
-      return button(state + " ↗", () => openGame(entry.id));
-    }), pair ? signed(pair.duplicate_spread) : "—"]));
+    changeText(cells[3], pair ? signed(pair.duplicate_spread) : "—");
   }
-  scoreboard.append(pairTable, node("p", "Game scores are shown in seat order. Engine A starts Game 1; Engine B starts Game 2.", "muted"));
 }
 
 function gameChoices() {
-  $("game-choice-label").hidden = gameId === null || !match?.games.some((entry) => entry.id === gameId);
+  const games = match?.games || [];
+  $("game-choice-label").hidden = route.game === null || !games.some((entry) => String(entry.id) === route.game);
   if (!$("game-choice-label").hidden) {
-    $("game-choice").replaceChildren(...match.games.map((entry) => option(gameLabel(entry), entry.id)));
-    $("game-choice").value = gameId;
+    setOptions($("game-choice"), games.map((entry) => [gameLabel(entry), entry.id]), route.game);
   }
 }
 
-async function updateMatch(id) {
+async function updateMatch() {
+  const id = route.match;
+  if (id === null) return;
   const request = ++matchRequest;
-  const entry = await api("matches/" + id);
-  if (request !== matchRequest || id !== matchId) return;
-  match = entry;
-  renderMatch();
-  gameChoices();
-  if (tab === "replay" && !game && !historicalName && gameId === null && match.games.length) openGame(match.games[0].id);
+  try {
+    const entry = await api("matches/" + encodeURIComponent(id));
+    if (request !== matchRequest || id !== route.match) return;
+    match = entry;
+    matchError = "";
+    renderMatch();
+    renderMatchChoices();
+    gameChoices();
+    syncReplay();
+  } catch (error) {
+    if (request !== matchRequest || id !== route.match) return;
+    if (error.status !== 404) throw error;
+    matchError = "Match not found. Pick another match or start a new one.";
+    renderMatch();
+    syncReplay();
+  }
+}
+
+function updateRunControl() {
+  const note = enginesLoading ? "Loading engines…" : !names.size ? "Engine list is unavailable."
+    : submitting ? "Starting match…" : running ? "Another match is running. Try again when it finishes."
+    : stale ? "Waiting for the server to reconnect…" : !matchesLoaded ? "Checking match status…" : "";
+  $("run-match").disabled = Boolean(note);
+  changeText($("run-note"), note);
+  $("run-note").hidden = !note;
+}
+
+async function loadEngines() {
+  if (enginesLoading) return;
+  enginesLoading = true;
+  $("engine-error").hidden = true;
+  updateRunControl();
+  try {
+    const entries = await api("engines");
+    if (!entries.length) throw new Error("No engines are registered.");
+    for (const engine of entries) names.set(engine.id, engine.name);
+    const options = [...names].map(([key, name]) => [name, key]);
+    for (const id of ["engine-a", "engine-b"]) {
+      setOptions($(id), options, id === "engine-b" && names.has("csw24-baseline") ? "csw24-baseline" : options[0][1]);
+      $(id).disabled = false;
+    }
+    renderMatchChoices();
+  } catch (error) {
+    $("engine-error-message").textContent = "Could not load engines: " + error.message;
+    $("engine-error").hidden = false;
+  } finally {
+    enginesLoading = false;
+    updateRunControl();
+  }
 }
 
 async function refreshMatches() {
-  const list = await api("matches");
-  running = list.some((entry) => entry.status === "running");
-  $("run-match").disabled = running || submitting;
-  if (!list.some((entry) => entry.id === matchId)) matchId = list[0]?.id ?? null;
-  const select = $("match-choice");
-  const options = list.map((entry) => option(matchLabel(entry), entry.id));
-  select.replaceChildren(...(options.length ? options : [option("No matches yet", "")]));
-  select.disabled = !options.length;
-  if (matchId !== null) {
-    select.value = matchId;
-    const selected = list.find((entry) => entry.id === matchId);
-    if (!match || match.id !== matchId || match.status !== selected.status || selected.status === "running") {
-      await updateMatch(matchId);
+  matches = await api("matches");
+  matchesLoaded = true;
+  running = matches.some((entry) => entry.status === "running");
+  if (route.match === null && route.game === null && matches.length) {
+    navigate({...route, match: String(matches[0].id)}, "replaceState");
+  } else if (route.match !== null) {
+    const selected = matches.find((entry) => String(entry.id) === route.match);
+    if (!match || selected?.status === "running" || (selected && match.status !== selected.status)) {
+      await updateMatch();
     }
-  } else {
-    match = null;
-    renderMatch();
   }
+  renderMatchChoices();
+  renderMatch();
 }
 
 function setStatus(message) {
@@ -159,6 +269,7 @@ function setStatus(message) {
 
 async function submitMatch(event) {
   event.preventDefault();
+  if ($("run-match").disabled) return;
   const raw = $("seeds").value.trim();
   const values = raw ? raw.split(",").map((seed) => seed.trim()) : null;
   if (values?.some((value) => !/^\d+$/.test(value))) {
@@ -166,21 +277,26 @@ async function submitMatch(event) {
     return;
   }
   submitting = true;
-  $("run-match").disabled = true;
+  updateRunControl();
   setStatus("Starting match…");
   try {
     const data = await api("matches", {
       method: "POST", headers: {"Content-Type": "application/json"},
       body: JSON.stringify({engines: [$("engine-a").value, $("engine-b").value], seeds: values?.map(Number)}),
     });
-    matchId = data.match_id;
-    setStatus("Match #" + matchId + " started.");
-    await refreshMatches();
+    running = true;
+    navigate({tab: "arena", match: String(data.match_id), game: null, archive: null});
+    setStatus("Match #" + data.match_id + " started.");
+    poll();
   } catch (error) {
     setStatus(error.message);
+    if (error.status === 409) {
+      running = true;
+      poll();
+    }
   } finally {
     submitting = false;
-    $("run-match").disabled = running;
+    updateRunControl();
   }
 }
 
@@ -248,35 +364,85 @@ function moveLabel(move) {
   return move.action === "E" ? "Exchange " + move.tiles : "Pass";
 }
 
-function renderLog() {
-  logRows = game.turns.map((turn) => row([
-    button(String(turn.turn), () => { stopPlaying(); seek(turn.turn); }), turn.player_name, moveLabel(turn.move),
-    signed(turn.move.score), turn.drawn_tiles || "—", turn.bag_before_count + " → " + turn.bag_after_count,
-    turn.think_ms == null ? "—" : turn.think_ms + " ms",
-  ]));
-  $("move-log").replaceChildren(...logRows);
-  $("log-note").textContent = game.historical ? "Draw order not recorded" : "Draw order as dealt";
+function hasAdjustment() {
+  return Boolean(game?.reason && game.turns.length && game.adjustments?.length === 2);
 }
 
-function seek(index) {
+function finalIndex() {
+  return game.turns.length + Number(hasAdjustment());
+}
+
+function isLive() {
+  return Boolean(game && !game.reason && match?.status !== "error");
+}
+
+function renderLog() {
+  for (const turn of game.turns.slice(logRows.length)) {
+    const log = row([
+      button(String(turn.turn), () => step(turn.turn)), turn.player_name, moveLabel(turn.move),
+      signed(turn.move.score), turn.drawn_tiles || "—", turn.bag_before_count + " → " + turn.bag_after_count,
+      turn.think_ms == null ? "—" : turn.think_ms + " ms",
+    ]);
+    logRows.push(log);
+    $("move-log").append(log);
+  }
+  if (hasAdjustment() && logRows.length === game.turns.length) {
+    const log = row([button("Final", () => step(finalIndex())), ""]);
+    const detail = log.cells[1];
+    detail.colSpan = 6;
+    detail.className = "adjustment";
+    detail.append(node("strong", "WESPA endgame rack adjustment"));
+    for (const [seat, adjustment] of game.adjustments.entries()) {
+      const score = game.scores[seat];
+      detail.append(node("span", "Seat " + (seat + 1) + " (" + game.players[seat] + "): " +
+        (score - adjustment) + " " + (adjustment < 0 ? "− " : "+ ") + Math.abs(adjustment) + " = " + score));
+    }
+    logRows.push(log);
+    $("move-log").append(log);
+  }
+  changeText($("log-note"), game.historical ? "Draw order not recorded" : "Draw order as dealt");
+}
+
+function seek(index, scroll = false) {
   if (!game) return;
-  current = Math.max(0, Math.min(index, game.turns.length));
-  const frame = current ? game.turns[current - 1] : game.initial;
-  const previous = current > 1 ? game.turns[current - 2] : current ? game.initial : null;
+  const moveCount = game.turns.length;
+  current = Math.max(0, Math.min(index, finalIndex()));
+  const moveIndex = Math.min(current, moveCount);
+  let frame = moveIndex ? game.turns[moveIndex - 1] : game.initial;
+  if (hasAdjustment() && current === moveCount) {
+    frame = {...frame, scores_after: game.scores.map((score, seat) => score - game.adjustments[seat])};
+  } else if (current > moveCount) {
+    frame = {...frame, player_idx: null, drawn_tiles: "", bag_before_count: frame.bag_after_count};
+  }
+  const previous = current > moveCount ? frame : moveIndex > 1 ? game.turns[moveIndex - 2] : moveIndex ? game.initial : null;
   renderBoard(frame, previous);
   renderRacks(frame);
   renderBag(frame);
   for (const [i, log] of logRows.entries()) log.classList.toggle("current", i + 1 === current);
+  if (scroll) {
+    if (current) logRows[current - 1]?.scrollIntoView({block: "nearest", inline: "nearest", container: "nearest"});
+    else $("move-scroll").scrollTop = 0;
+  }
   $("scrub").value = current;
-  $("turn-number").textContent = current + " / " + game.turns.length;
-  $("prev-turn").disabled = current === 0;
-  $("next-turn").disabled = current === game.turns.length;
+  changeText($("turn-number"), current > moveCount ? "Final score" : current + " / " + moveCount);
+  // Keep the focused control in place if a poll changes its availability.
+  for (const [id, blocked] of [["prev-turn", current === 0], ["next-turn", current === finalIndex()]]) {
+    $(id).setAttribute("aria-disabled", String(blocked));
+  }
+  $("jump-live").hidden = !isLive() || followLive || current === moveCount;
+}
+
+function step(index) {
+  if (!game) return;
+  stopPlaying();
+  followLive = isLive() && index >= game.turns.length;
+  seek(index, true);
 }
 
 function stopPlaying() {
   clearInterval(playback);
   playback = null;
-  $("play").textContent = "Play";
+  changeText($("play"), "Play");
   $("play").setAttribute("aria-label", "Play replay");
 }
 
@@ -285,47 +451,111 @@ function togglePlaying() {
     stopPlaying();
     return;
   }
-  if (!game?.turns.length) return;
-  if (current === game.turns.length) seek(0);
-  $("play").textContent = "Pause";
+  if (!game || !finalIndex()) return;
+  followLive = false;
+  if (current === finalIndex()) seek(0, true);
+  changeText($("play"), "Pause");
   $("play").setAttribute("aria-label", "Pause replay");
   playback = setInterval(() => {
-    seek(current + 1);
-    if (current === game.turns.length) stopPlaying();
+    seek(current + 1, true);
+    if (current === finalIndex()) stopPlaying();
   }, 700);
 }
 
-function showGame(entry, position) {
+function showGame(entry, opening = false) {
   game = entry;
   $("replay-notice").hidden = true;
   $("viewer").hidden = false;
-  $("game-title").textContent = entry.players.join(" vs ");
-  const adjustment = entry.adjustments?.some(Boolean) ? " · Endgame adjustment " + entry.adjustments.map(signed).join(" / ") : "";
-  $("game-caption").textContent = (entry.seed == null ? "Audit record" : "Seed " + entry.seed) +
-    " · " + (entry.reason || "In progress") + adjustment;
-  $("scrub").max = entry.turns.length;
-  $("play").disabled = !entry.turns.length;
+  changeText($("game-title"), entry.players.join(" vs "));
+  changeText($("game-caption"), (entry.seed == null ? "Audit record" : "Seed " + entry.seed) +
+    " · " + (entry.reason || (match?.status === "error" ? "Match stopped" : "In progress")));
+  $("scrub").max = finalIndex();
+  $("play").setAttribute("aria-disabled", String(!finalIndex()));
   gameChoices();
+  archiveNav();
   renderLog();
-  seek(position);
+  if (opening) followLive = isLive();
+  if (followLive && !isLive()) followLive = false;
+  const target = opening ? (isLive() ? finalIndex() : Math.min(1, finalIndex()))
+    : followLive ? finalIndex() : current;
+  seek(target, !opening && followLive);
+  if (opening) {
+    $("move-scroll").scrollTop = 0;
+    $("move-scroll").scrollLeft = 0;
+  }
 }
 
-async function openGame(id, archive = false) {
-  const request = ++replayRequest;
+function resetGame() {
+  ++gameRequest;
   stopPlaying();
-  gameId = archive ? null : id;
-  historicalName = archive ? id : null;
   game = null;
-  chooseTab("replay");
+  current = 0;
+  followLive = false;
+  logRows = [];
+  $("move-log").replaceChildren();
+  $("move-scroll").scrollTop = 0;
   $("viewer").hidden = true;
+  $("game-error").hidden = true;
+  $("replay-notice").textContent = "";
+}
+
+function showGameError(error) {
+  $("viewer").hidden = true;
+  $("replay-notice").hidden = true;
+  $("game-error").hidden = false;
+  const notFound = error.status === 404;
+  $("game-error-title").textContent = notFound ? "Game not found" : "Could not load game";
+  $("game-error-message").textContent = notFound ? "This game ID is unavailable or does not belong to the selected match." : error.message;
+  $("retry-game").hidden = notFound;
+}
+
+function gamePath() {
+  return route.archive !== null ? "historical/" + encodeURIComponent(route.archive) : "games/" + encodeURIComponent(route.game);
+}
+
+async function loadGame() {
+  const request = ++gameRequest;
+  $("game-error").hidden = true;
   $("replay-notice").hidden = false;
   $("replay-notice").textContent = "Loading game…";
   try {
-    const entry = await api(archive ? "historical/" + encodeURIComponent(id) : "games/" + id);
-    if (request === replayRequest) showGame(entry, Math.min(1, entry.turns.length));
+    const entry = await api(gamePath());
+    if (request !== gameRequest) return;
+    if (route.game !== null && entry.match_id != null) {
+      const owner = String(entry.match_id);
+      if (route.match !== null && route.match !== owner) throw Object.assign(new Error("Wrong match"), {status: 404});
+      if (route.match === null) navigate({...route, match: owner}, "replaceState");
+    }
+    showGame(entry, true);
   } catch (error) {
-    if (request === replayRequest) $("replay-notice").textContent = error.message;
+    if (request === gameRequest) showGameError(error);
   }
+}
+
+function syncReplay() {
+  if (route.tab !== "replay" || game || !$("game-error").hidden) return;
+  if (route.game !== null || route.archive !== null) {
+    if ($("replay-notice").textContent !== "Loading game…" || $("replay-notice").hidden) loadGame();
+    return;
+  }
+  if (match?.games.length) {
+    navigate({...route, game: String(match.games[0].id)}, "replaceState");
+    return;
+  }
+  $("replay-notice").hidden = false;
+  const note = match?.status === "running" ? "Waiting for the first game to start…"
+    : matchError || (route.match !== null && !match ? "Loading match…" : "Open a game from the Arena or Historical tab to start.");
+  changeText($("replay-notice"), note);
+}
+
+function openGame(id, historical = false) {
+  navigate({...route, tab: "replay", game: historical ? null : String(id), archive: historical ? id : null});
+}
+
+function markStale() {
+  stale = true;
+  $("offline").hidden = false;
+  updateRunControl();
 }
 
 async function poll() {
@@ -333,68 +563,132 @@ async function poll() {
   polling = true;
   try {
     await refreshMatches();
-    if (tab === "replay" && gameId !== null && game && !game.reason) {
-      const id = gameId, request = replayRequest;
-      const entry = await api("games/" + id);
-      if (request === replayRequest && (entry.turns.length !== game.turns.length || entry.reason !== game.reason)) {
-        const tailing = !playback && current === game.turns.length;
-        showGame(entry, tailing ? entry.turns.length : current);
+    if (route.tab === "replay" && route.game !== null && game && !game.reason) {
+      const request = gameRequest, previous = game;
+      const entry = await api(gamePath());
+      if (request === gameRequest && (entry.turns.length !== previous.turns.length || entry.reason !== previous.reason ||
+          match?.status === "error")) {
+        const wasFollowing = followLive;
+        showGame(entry);
+        if (wasFollowing && entry.reason) seek(finalIndex(), true);
       }
     }
-  } catch (error) {
-    if (!match) $("scoreboard").textContent = error.message;
+    stale = false;
+    $("offline").hidden = true;
+  } catch {
+    markStale();
   } finally {
     polling = false;
+    updateRunControl();
   }
+}
+
+function visibleArchive() {
+  const filter = $("archive-filter").value;
+  const sort = $("archive-sort").value;
+  const entries = archive.filter((entry) => !filter || entry.outcome === filter);
+  if (sort !== "seed") entries.sort((a, b) => {
+    if (a.spread == null) return b.spread == null ? 0 : 1;
+    if (b.spread == null) return -1;
+    return sort === "high" ? b.spread - a.spread : a.spread - b.spread;
+  });
+  return entries;
+}
+
+function nearbyArchive(offset) {
+  const entries = visibleArchive();
+  const index = entries.findIndex((entry) => entry.name === route.archive);
+  return index < 0 ? null : entries[index + offset];
+}
+
+function archiveNav() {
+  $("archive-nav").hidden = route.archive === null;
+  $("prev-game").disabled = !nearbyArchive(-1);
+  $("next-game").disabled = !nearbyArchive(1);
+}
+
+function renderArchive() {
+  renderStats("archive-summary", archiveStats ? [
+    "Engine W–L–T " + recordLabel(archiveStats),
+    "Average Engine spread " + (archiveStats.average_spread === null ? "—" : rounded(archiveStats.average_spread)),
+    archive.length + " games",
+  ] : []);
+  const entries = visibleArchive();
+  $("archive-empty").hidden = Boolean(entries.length);
+  $("archive-games").replaceChildren(...entries.map((entry) => {
+    const seat = entry.players?.findIndex((player) => player === "Engine" || player === "Independent Engine");
+    return row([
+      button(entry.name, () => openGame(entry.name, true)),
+      entry.scores?.[seat] ?? "—", entry.scores?.[1 - seat] ?? "—",
+      entry.error || ({win: "Win", loss: "Loss", tie: "Tie"}[entry.outcome] ?? "—"),
+      entry.spread == null ? "—" : signed(entry.spread),
+    ]);
+  }));
+  archiveNav();
 }
 
 async function loadArchive() {
-  const archive = $("archive");
+  if (archiveLoading) return;
+  archiveLoading = true;
+  $("archive-notice").hidden = false;
+  $("archive-notice").textContent = "Loading archive…";
+  $("retry-archive").hidden = true;
   try {
-    const records = await api("historical");
-    archive.replaceChildren(...records.map(({name}) => button(name, () => openGame(name, true))));
-    if (!records.length) archive.textContent = "No historical records are installed.";
+    const data = await api("historical?summary=1");
+    archive = Array.isArray(data) ? [...data].sort((a, b) => a.name.localeCompare(b.name, undefined, {numeric: true})) : data.games;
+    archiveStats = data.summary;
+    $("archive-notice").hidden = Boolean(archive.length);
+    $("archive-notice").textContent = "No historical records are installed.";
+    $("archive").hidden = !archive.length;
+    renderArchive();
   } catch (error) {
-    archive.textContent = error.message;
+    $("archive-notice").textContent = "Could not load historical games: " + error.message;
+    $("retry-archive").hidden = false;
+  } finally {
+    archiveLoading = false;
   }
 }
 
-async function init() {
+function init() {
   for (const control of document.querySelectorAll("[data-tab]")) {
-    control.addEventListener("click", () => chooseTab(control.dataset.tab));
+    control.addEventListener("click", () => navigateTab(control.dataset.tab));
   }
+  window.addEventListener("popstate", () => navigate(readRoute(), null));
   $("match-form").addEventListener("submit", submitMatch);
-  $("match-choice").addEventListener("change", async (event) => {
-    matchId = Number(event.target.value);
-    try {
-      await updateMatch(matchId);
-    } catch (error) {
-      $("scoreboard").textContent = error.message;
-    }
+  $("match-choice").addEventListener("change", (event) => {
+    navigate({tab: "arena", match: event.target.value, game: null, archive: null});
   });
-  $("game-choice").addEventListener("change", (event) => openGame(Number(event.target.value)));
-  $("prev-turn").addEventListener("click", () => { stopPlaying(); seek(current - 1); });
-  $("next-turn").addEventListener("click", () => { stopPlaying(); seek(current + 1); });
-  $("scrub").addEventListener("input", (event) => { stopPlaying(); seek(Number(event.target.value)); });
+  $("game-choice").addEventListener("change", (event) => openGame(event.target.value));
+  $("prev-turn").addEventListener("click", () => { if (current > 0) step(current - 1); });
+  $("next-turn").addEventListener("click", () => { if (game && current < finalIndex()) step(current + 1); });
+  $("scrub").addEventListener("input", (event) => step(Number(event.target.value)));
+  $("jump-live").addEventListener("click", () => {
+    step(game.turns.length);
+    $("scrub").focus({preventScroll: true});
+  });
   $("play").addEventListener("click", togglePlaying);
+  $("replay-back").addEventListener("click", () => navigateTab("arena"));
+  $("retry-game").addEventListener("click", loadGame);
+  $("retry-engines").addEventListener("click", loadEngines);
+  $("retry-archive").addEventListener("click", loadArchive);
+  $("archive-filter").addEventListener("change", renderArchive);
+  $("archive-sort").addEventListener("change", renderArchive);
+  for (const [id, offset] of [["prev-game", -1], ["next-game", 1]]) {
+    $(id).addEventListener("click", () => {
+      const entry = nearbyArchive(offset);
+      if (entry) openGame(entry.name, true);
+    });
+  }
   document.addEventListener("keydown", (event) => {
-    if (tab !== "replay" || !game || event.target.matches("input, select, textarea")) return;
+    if (route.tab !== "replay" || !game || event.target.matches("input, select, textarea")) return;
     if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
     event.preventDefault();
-    stopPlaying();
-    seek(current + (event.key === "ArrowLeft" ? -1 : 1));
+    step(current + (event.key === "ArrowLeft" ? -1 : 1));
   });
+  navigate(route, null);
+  loadEngines();
   loadArchive();
-  try {
-    for (const engine of await api("engines")) names.set(engine.id, engine.name);
-    for (const id of ["engine-a", "engine-b"]) {
-      $(id).replaceChildren(...[...names].map(([key, name]) => option(name, key)));
-    }
-    $("engine-b").value = "csw24-baseline";
-  } catch (error) {
-    setStatus(error.message);
-  }
-  await poll();
+  poll();
   setInterval(poll, 1500);
 }
 

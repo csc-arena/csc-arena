@@ -16,7 +16,7 @@ from unittest.mock import patch
 from urllib.request import urlopen
 
 from arena import server as arena_server
-from arena.adapters import AUDIT_DIR, BUILTINS, HISTORICAL_DIR, WORD_LIST, LineAdapter, LineEngine, parse_move
+from arena.adapters import BUILTINS, HISTORICAL_DIR, WORD_LIST, LineAdapter, LineEngine, parse_move
 from arena.historical import archive_entry, archive_paths, archive_summary, read_game
 from arena.referee import EMPTY, TILES, Game, IllegalMove, Move, dictionary, play_match, score_placement, tile
 from arena.server import Handler, match_request
@@ -115,8 +115,8 @@ class AdapterTests(unittest.TestCase):
                 parse_move(line)
             self.assertIn(repr(line), str(caught.exception))
 
-    @unittest.skipUnless(WORD_LIST.is_file() and all((AUDIT_DIR / "build" / name).is_file()
-                         for name in ("engine-398a0bd", "engine-baseline")), "audit binaries not installed")
+    @unittest.skipUnless(WORD_LIST.is_file() and all(Path(BUILTINS[key].command[0]).is_file()
+                         for key in ("csw24-398a0bd-fast", "csw24-baseline")), "match assets not installed")
     def test_paired_match_uses_duplicate_openings_and_swaps_seats(self):
         final = {}
         def record(seed, leg, game):
@@ -133,6 +133,23 @@ class AdapterTests(unittest.TestCase):
         self.assertTrue(first["turns"])
         self.assertTrue(second["turns"])
         self.assertEqual(result["total_spread"], first["scores"][0] - first["scores"][1] - second["scores"][0] + second["scores"][1])
+        self.assertNotEqual(first["scores"], second["scores"])
+        self.assertNotEqual(result["total_spread"], 0)
+
+    @unittest.skipUnless(Path(BUILTINS["csw24-baseline"].command[0]).is_file(), "greedy binary not built")
+    def test_baseline_chooses_raw_score_and_passes_without_a_play(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "words"
+            path.write_text("AA\nCAT\n", encoding="ascii")
+            binary = BUILTINS["csw24-baseline"].command[0]
+            with LineAdapter((binary, str(path))) as adapter:
+                move = adapter.move(EMPTY, "AAACT", 86, "-")
+                _, _, score = score_placement(EMPTY, "AAACT", move, {"AA", "CAT"})
+                self.assertEqual(score, 10)
+                self.assertEqual(adapter.move(EMPTY, "ZZ", 86, "-"), Move("P"))
+            with LineAdapter((binary, str(path.with_name("missing")))) as adapter:
+                with self.assertRaisesRegex(RuntimeError, "Engine exited without a move|Engine protocol I/O failed"):
+                    adapter.move(EMPTY, "AAACT", 86, "-")
 
 
 class ApiTests(unittest.TestCase):

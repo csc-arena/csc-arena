@@ -4,9 +4,11 @@ Run paired engine matches and inspect each turn, rack, draw, and bag count in a 
 
 ## Run locally
 
-Requires Python 3.10+ on a POSIX host. The arena needs CSW24 at runtime to validate plays and initialize the built-in engines; the list is intentionally excluded from Git and the Docker image and is not served over HTTP. Obtain your own authorized CSW24 word list from your Collins/WESPA lexicon provider or a licensed engine distribution. Keep it outside the checkout and supply a readable ASCII text file of uppercase words, one per line. For the built-in engines, obtain the audit executables separately under `build/` (or build compatible executables for your platform). Historical `games/csw24/` records are optional.
+Requires Python 3.10+ on a POSIX host and a C++20 compiler to build CSC Baseline. The arena needs CSW24 at runtime to validate plays and initialize the built-in engines; the list is intentionally excluded from Git and the Docker image and is not served over HTTP. Obtain your own authorized CSW24 word list from your Collins/WESPA lexicon provider or a licensed engine distribution. Keep it outside the checkout and supply a readable ASCII text file of uppercase words, one per line. Obtain the audit executable `build/engine-398a0bd` separately (or build a compatible executable for your platform). Historical `games/csw24/` records are optional.
 
 ```sh
+mkdir -p build
+g++ -std=c++20 -O3 -o build/greedy_engine arena/greedy_engine.cpp
 ARENA_AUDIT_DIR=/path/to/scrabble-engine \
 ARENA_WORD_LIST=/path/to/csw24.txt python3 -m arena.server
 ```
@@ -15,7 +17,7 @@ Open [localhost:8080](http://localhost:8080). When `ARENA_WORD_LIST` is not set,
 
 For a local checkout you can also use `ARENA_WORD_LIST=/path/to/csw24.txt ./start-local.sh`. The launcher binds to localhost, looks for engine executables in `audit/build/` by default, and stores matches in `data/arena.db`.
 
-The four built-in entries are the audited 398a0bd engine at three search settings and the supplied baseline. The Quackle audit games are available in the Historical tab. Historical draws are reconstructed from recorded racks; their physical order isn't known.
+CSC Baseline takes the highest-scoring legal placement or passes if there is none. CSC Fast uses the audited engine's static rack-leave heuristic; CSC Standard and CSC Deep use the same engine with 8 and 20 configured rollout samples, respectively. The Docker image builds Baseline automatically. The Quackle audit games are available in the Historical tab. Historical draws are reconstructed from recorded racks; their physical order isn't known.
 
 ## Host with Docker
 
@@ -50,4 +52,4 @@ The referee owns deterministic shuffling, opening deals, exchanges, draws, valid
 python3 -m unittest discover -s tests -v
 ```
 
-Tests that require the audit bundle skip when the supplied assets are not installed.
+Tests that require the audit assets or the compiled CSC Baseline skip when they are not installed.

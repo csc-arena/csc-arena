@@ -13,6 +13,7 @@ from .referee import Move
 AUDIT_DIR = Path(os.environ.get("ARENA_AUDIT_DIR", "/home/ubuntu/repos/csw24-audit/scrabble-engine"))
 WORD_LIST = Path(os.environ.get("ARENA_WORD_LIST", AUDIT_DIR / "build/csw24.txt"))
 HISTORICAL_DIR = Path(os.environ.get("ARENA_HISTORICAL_DIR", AUDIT_DIR / "games/csw24"))
+GREEDY_BINARY = Path(__file__).resolve().parents[1] / "build" / "greedy_engine"
 
 
 class EngineAdapter(Protocol):
@@ -121,6 +122,6 @@ def csw_engine(name, binary, samples):
 BUILTINS = {
     "csw24-398a0bd-fast": csw_engine("CSC Fast", "engine-398a0bd", 0),
     "csw24-398a0bd-sim": csw_engine("CSC Standard", "engine-398a0bd", 8),
-    "csw24-baseline": csw_engine("CSC Baseline", "engine-baseline", 0),
+    "csw24-baseline": LineEngine("CSC Baseline", (str(GREEDY_BINARY), str(WORD_LIST.resolve()))),
     "csw24-398a0bd-deep": csw_engine("CSC Deep", "engine-398a0bd", 20),
 }

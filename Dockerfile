@@ -1,3 +1,8 @@
+FROM gcc:14-bookworm AS engine
+WORKDIR /src
+COPY arena/greedy_engine.cpp .
+RUN g++ -std=c++20 -O3 -static -o /greedy_engine greedy_engine.cpp
+
 FROM python:3.11-slim
 RUN pip install --no-cache-dir gunicorn==23.0.0 \
     && groupadd -g 10001 arena \
@@ -6,6 +11,7 @@ RUN pip install --no-cache-dir gunicorn==23.0.0 \
 WORKDIR /app
 COPY arena/ arena/
 COPY static/ static/
+COPY --from=engine /greedy_engine /app/build/greedy_engine
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 \
     ARENA_WORD_LIST=/data/csw24.txt ARENA_DB=/data/arena.db ARENA_AUDIT_DIR=/audit
 USER arena

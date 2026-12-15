@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Scrabble Engine Arena</title>
+  <title>CSC Engine Arena</title>
   <link rel="icon" type="image/svg+xml" href="/favicon.ico">
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
@@ -12,7 +12,7 @@
   <header class="masthead">
     <div class="shell brand">
       <div class="mark" aria-hidden="true">A<sub>1</sub></div>
-      <div><h1>Scrabble Engine Arena</h1><p>Reproducible head-to-head engine matches</p></div>
+      <div><h1>CSC Engine Arena</h1><p>Reproducible head-to-head engine matches</p></div>
       <div class="rules"><span>CSW24</span><span>WESPA</span></div>
     </div>
     <nav class="shell" aria-label="Workbench">
@@ -88,7 +88,7 @@
         </div>
         <div class="viewer-grid">
           <div class="panel board-panel">
-            <div id="board" aria-label="Scrabble board"></div>
+            <div id="board" aria-label="Game board"></div>
             <div class="legend" aria-label="Board legend">
               <span class="T">TW</span><span class="D">DW</span><span class="t">TL</span><span class="d">DL</span><span>★ Center</span>
               <span class="legend-new">Played this turn</span>
@@ -165,13 +165,13 @@
         <h3>Register an engine</h3>
         <p>Add a unique ID to <code>BUILTINS</code> in <code>arena/adapters.py</code> and restart the arena server. Use absolute paths:</p>
         <pre>BUILTINS["my-engine"] = LineEngine(
-    "My Scrabble engine", ("/absolute/path/to/wrapper",)
+    "My engine", ("/absolute/path/to/wrapper",)
 )</pre>
         <h3>Quackle and Akuru</h3>
         <p>Quackle is available here through the historical audit games. To add either engine for live play, wrap its position evaluator in this protocol and register the wrapper on the server. The wrapper chooses a move from the provided position without running the real game, drawing real tiles, or passing a shared bag or RNG to the referee.</p>
       </article>
     </section>
   </main>
-  <footer class="shell"><span>Scrabble Engine Arena · CSW24 / WESPA</span><a href="https://cognition.beta.devinenterprise.com/sessions/ba7e6ec73fa148ef8a9a49abd158adcf">Request changes</a></footer>
+  <footer class="shell"><span>CSC Engine Arena · CSW24 / WESPA</span><a href="https://cognition.beta.devinenterprise.com/sessions/ba7e6ec73fa148ef8a9a49abd158adcf">Request changes</a></footer>
 </body>
 </html>

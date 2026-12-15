@@ -138,10 +138,10 @@ class AdapterTests(unittest.TestCase):
 class ApiTests(unittest.TestCase):
     def test_engine_labels_and_saved_replay_seats(self):
         expected = {
-            "csw24-baseline": "Scrabble Baseline",
-            "csw24-398a0bd-fast": "Scrabble Fast",
-            "csw24-398a0bd-sim": "Scrabble Standard",
-            "csw24-398a0bd-deep": "Scrabble Deep",
+            "csw24-baseline": "CSC Baseline",
+            "csw24-398a0bd-fast": "CSC Fast",
+            "csw24-398a0bd-sim": "CSC Standard",
+            "csw24-398a0bd-deep": "CSC Deep",
         }
         self.assertEqual({key: engine.name for key, engine in BUILTINS.items()}, expected)
         ids = ["csw24-398a0bd-sim", "csw24-baseline"]

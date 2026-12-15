@@ -1,4 +1,4 @@
-# Scrabble Engine Arena
+# CSC Engine Arena
 
 Run paired engine matches and inspect each turn, rack, draw, and bag count in a browser.
 
